@@ -6,61 +6,102 @@ import requests
 import streamlit as st
 from sqlalchemy import create_engine
 
+
 # ==========================================================
 # PAGE CONFIG
 # ==========================================================
+
 st.set_page_config(
     page_title="SCEF Extractor",
     layout="wide"
 )
 
+
 # ==========================================================
 # DATABASE
 # ==========================================================
+
 DB_FILE = "scef_data.db"
-engine = create_engine(f"sqlite:///{DB_FILE}")
+
+engine = create_engine(
+    f"sqlite:///{DB_FILE}"
+)
+
 
 # ==========================================================
 # CONFIGURATION
 # ==========================================================
+
 ORIGIN_URL = "https://azrpscefappgwst.scef.iasp.tgscloud.net"
 
+COUNTRY = "Angola"
+
 CONFIG = {
+
     "Material Overview": {
+
         "title": "SCEF Material Overview",
-        "endpoint": "https://azrpscefappgwweb.scef.iasp.tgscloud.net/api/v1/material/availability-on-stock",
+
+        "endpoint": (
+            "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+            "/api/v1/material/availability-on-stock"
+        ),
+
         "table": "material_overview",
+
         "button": "Refresh Materials",
+
         "default_filter": {
             "name": "Availability status",
-            "selected": ["At stock mini", "Missing", "OK"],
-            "currentlyShown": 100,
-        },
+            "selected": [
+                "At stock mini",
+                "Missing",
+                "OK"
+            ],
+            "currentlyShown": 100
+        }
     },
 
     "MRP Review": {
+
         "title": "SCEF Planned Orders",
-        "endpoint": "https://azrpscefappgwweb.scef.iasp.tgscloud.net/api/v1/mrp/list",
+
+        "endpoint": (
+            "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+            "/api/v1/mrp/list"
+        ),
+
         "table": "planned_orders",
+
         "button": "Refresh Planned Orders",
+
         "default_filter": {
             "name": "Planned Order Status",
             "selected": ["Opened"],
-            "currentlyShown": 100,
-        },
-    },
+            "currentlyShown": 100
+        }
+    }
 }
+
 
 # ==========================================================
 # SESSION STATE
 # ==========================================================
+
 if "auth_token" not in st.session_state:
     st.session_state.auth_token = ""
+
 
 # ==========================================================
 # DATABASE FUNCTIONS
 # ==========================================================
+
 def save_to_database(df, table_name):
+
+    if df.empty:
+        raise ValueError(
+            "No records returned. Existing database preserved."
+        )
 
     df.to_sql(
         table_name,
@@ -74,38 +115,57 @@ def save_to_database(df, table_name):
 def load_from_database(table_name):
 
     try:
+
         return pd.read_sql(
             f"SELECT * FROM {table_name}",
             engine
         )
 
     except Exception:
+
         return pd.DataFrame()
 
 
 # ==========================================================
 # API FUNCTIONS
 # ==========================================================
-def build_headers(token, origin, extra_key=None, extra_val=None):
+
+def build_headers(
+    token,
+    origin,
+    extra_key=None,
+    extra_val=None
+):
 
     headers = {
+
         "Authorization": f"Bearer {token.strip()}",
+
         "Accept": "application/json, text/plain, */*",
+
         "Content-Type": "application/json",
+
         "Origin": origin.rstrip("/"),
+
         "Referer": f"{origin.rstrip('/')}/",
+
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/131.0.0.0 Safari/537.36"
-        ),
+        )
     }
 
     if extra_key and extra_val:
+
         headers[extra_key.strip()] = extra_val.strip()
 
     return headers
 
+
+# ==========================================================
+# API PAGINATION
+# ==========================================================
 
 def fetch_paginated_data(
     url,
@@ -118,81 +178,95 @@ def fetch_paginated_data(
     title="records"
 ):
 
-    session = requests.Session()
-
     all_records = []
+
     offset = 0
+
     pages = 0
 
     progress = st.progress(0)
+
     status = st.empty()
 
-    while True:
+    with requests.Session() as session:
 
-        if page_limit > 0 and pages >= page_limit:
-            break
+        while True:
 
-        payload = {
-            "apiName": None,
-            "count": page_size,
-            "country": country,
-            "currentFilters": filters,
-            "offset": offset,
-            "sortColumn": None,
-            "sortDirection": None,
-            "viewName": None,
-        }
+            if page_limit > 0 and pages >= page_limit:
+                break
 
-        response = session.post(
-            url,
-            headers=headers,
-            json=payload,
-            timeout=120
-        )
+            payload = {
 
-        response.raise_for_status()
+                "apiName": None,
 
-        data = response.json()
+                "count": page_size,
 
-        if isinstance(data, list):
-            items = data
+                "country": country,
 
-        elif isinstance(data, dict):
-            items = (
-                data.get("items")
-                or data.get("data")
-                or data.get("results")
-                or []
+                "currentFilters": filters,
+
+                "offset": offset,
+
+                "sortColumn": None,
+
+                "sortDirection": None,
+
+                "viewName": None
+            }
+
+            response = session.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=120
             )
 
-        else:
-            items = []
+            response.raise_for_status()
 
-        if not items:
-            break
+            data = response.json()
 
-        all_records.extend(items)
+            if isinstance(data, list):
 
-        pages += 1
+                items = data
 
-        status.text(
-            f"Page {pages:,} | "
-            f"Downloaded {len(all_records):,} rows"
-        )
+            elif isinstance(data, dict):
 
-        progress.progress(
-            min(
-                0.99,
-                pages / max(page_limit, pages + 1)
+                items = (
+                    data.get("items")
+                    or data.get("data")
+                    or data.get("results")
+                    or []
+                )
+
+            else:
+
+                items = []
+
+            if not items:
+                break
+
+            all_records.extend(items)
+
+            pages += 1
+
+            status.text(
+                f"Page {pages:,} | "
+                f"Downloaded {len(all_records):,} rows"
             )
-        )
 
-        if len(items) < page_size:
-            break
+            progress.progress(
+                min(
+                    0.99,
+                    pages / max(page_limit, pages + 1)
+                )
+            )
 
-        offset += page_size
+            if len(items) < page_size:
+                break
 
-        time.sleep(delay)
+            offset += page_size
+
+            time.sleep(delay)
 
     progress.progress(1.0)
 
@@ -207,6 +281,7 @@ def fetch_paginated_data(
 # ==========================================================
 # SEARCH
 # ==========================================================
+
 def global_search(df, search_term):
 
     if not search_term:
@@ -218,7 +293,8 @@ def global_search(df, search_term):
         .str.contains(
             search_term,
             case=False,
-            na=False
+            na=False,
+            regex=False
         )
     )
 
@@ -228,7 +304,11 @@ def global_search(df, search_term):
 # ==========================================================
 # EXCEL DOWNLOAD
 # ==========================================================
+
 def create_excel_download(df, filename):
+
+    if df.empty:
+        return
 
     buffer = BytesIO()
 
@@ -246,102 +326,132 @@ def create_excel_download(df, filename):
         "📥 Download Excel",
         data=buffer.getvalue(),
         file_name=filename,
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        mime=(
+            "application/vnd.openxmlformats-officedocument."
+            "spreadsheetml.sheet"
+        )
     )
+
 
 # ==========================================================
 # NAVIGATION
 # ==========================================================
+
 active_tab = st.segmented_control(
     "Navigation Tabs",
-    ["Material Overview", "MRP Review"],
-    default="Material Overview",
+    [
+        "Material Overview",
+        "MRP Review"
+    ],
+    default="Material Overview"
 )
 
 cfg = CONFIG[active_tab]
 
 st.title(cfg["title"])
 
+
+# ==========================================================
+# INTERNAL API PARAMETERS
+# ==========================================================
+
+# These parameters are configured internally.
+# They are not displayed in the sidebar.
+
+api_url = cfg["endpoint"]
+
+origin_url = ORIGIN_URL
+
+country = COUNTRY
+
+
 # ==========================================================
 # SIDEBAR
 # ==========================================================
+
 with st.sidebar:
 
     st.header("Refresh Data")
 
-    api_url = st.text_input(
-        "API Endpoint",
-        value=cfg["endpoint"]
-    )
-
-    origin_url = st.text_input(
-        "Origin",
-        value=ORIGIN_URL
-    )
-
+    # Bearer Token
     auth_token = st.text_input(
         "Bearer Token",
-        value=st.session_state.auth_token,
-        type="password"
+        type="password",
+        key="auth_token",
+        help="Required only when fetching fresh data."
     )
 
-    st.session_state.auth_token = auth_token
-
-    country = st.text_input(
-        "Country",
-        value="Angola"
-    )
-
+    # Apply Default Filter
     apply_filter = st.checkbox(
         "Apply Default Filter",
-        value=False
+        value=False,
+        key=f"filter_{active_tab}"
     )
 
+    # Rows per API Call
     batch_size = st.number_input(
         "Rows per Call",
         min_value=100,
         max_value=50000,
-        value=1000
+        value=1000,
+        step=100,
+        key=f"batch_{active_tab}"
     )
 
+    # Maximum Pages
     max_pages = st.number_input(
         "Max Pages (0 = All)",
         min_value=0,
         max_value=100000,
-        value=0
+        value=0,
+        step=1,
+        key=f"pages_{active_tab}"
     )
 
+    # Delay Between Calls
     delay_sec = st.slider(
-        "Delay",
-        0.0,
-        2.0,
-        0.2
+        "Delay Between Calls (sec)",
+        min_value=0.0,
+        max_value=2.0,
+        value=0.2,
+        step=0.1,
+        key=f"delay_{active_tab}"
     )
 
+    # Refresh Button
     refresh_data = st.button(
         cfg["button"],
-        type="primary"
+        type="primary",
+        use_container_width=True,
+        key=f"refresh_{active_tab}"
     )
+
 
 # ==========================================================
 # REFRESH DATABASE
 # ==========================================================
+
 if refresh_data:
 
-    if not auth_token:
+    if not auth_token.strip():
 
-        st.error("Please provide Bearer Token")
+        st.error(
+            "Please provide a valid Bearer Token."
+        )
 
     else:
 
         filters = []
 
         if apply_filter:
-            filters = [cfg["default_filter"]]
+
+            filters = [
+                cfg["default_filter"]
+            ]
 
         headers = build_headers(
-            auth_token,
-            origin_url
+            token=auth_token,
+            origin=origin_url
         )
 
         try:
@@ -351,47 +461,93 @@ if refresh_data:
                 headers=headers,
                 country=country,
                 filters=filters,
-                page_size=batch_size,
-                page_limit=max_pages,
+                page_size=int(batch_size),
+                page_limit=int(max_pages),
                 delay=delay_sec,
                 title=active_tab
             )
 
-            save_to_database(
-                fresh_df,
-                cfg["table"]
+            if fresh_df.empty:
+
+                st.warning(
+                    "No records returned. "
+                    "Existing database preserved."
+                )
+
+            else:
+
+                save_to_database(
+                    fresh_df,
+                    cfg["table"]
+                )
+
+                # Clear cached database data
+                load_from_database.clear()
+
+                st.success(
+                    f"{len(fresh_df):,} rows stored "
+                    f"in the SQLite database."
+                )
+
+        except requests.exceptions.HTTPError as e:
+
+            status_code = (
+                e.response.status_code
+                if e.response is not None
+                else None
             )
 
-            st.cache_data.clear()
+            if status_code in (401, 403):
 
-            st.success(
-                f"{len(fresh_df):,} rows stored "
-                f"in Streamlit database."
-            )
+                st.error(
+                    "Authentication or authorization failed. "
+                    "Please check your Bearer Token."
+                )
+
+            else:
+
+                st.error(
+                    f"API request failed: {e}"
+                )
 
         except Exception as e:
 
-            st.exception(e)
+            st.error(
+                f"Error refreshing data: {e}"
+            )
+
 
 # ==========================================================
-# LOAD DATA
+# LOAD DATA FROM DATABASE
 # ==========================================================
+
 df = load_from_database(
     cfg["table"]
 )
 
+
 # ==========================================================
-# DISPLAY
+# DISPLAY DATA
 # ==========================================================
+
 if not df.empty:
 
     st.success(
         f"{len(df):,} rows loaded "
-        f"from local database."
+        f"from the local SQLite database."
     )
 
+    # ------------------------------------------------------
+    # SEARCH
+    # ------------------------------------------------------
+
     search_term = st.text_input(
-        "Search"
+        "Search All Columns",
+        placeholder=(
+            "Search by material number, description, "
+            "plant, planned order..."
+        ),
+        key=f"search_{active_tab}"
     )
 
     filtered_df = global_search(
@@ -399,24 +555,38 @@ if not df.empty:
         search_term
     )
 
+    # ------------------------------------------------------
+    # METRICS
+    # ------------------------------------------------------
+
     col1, col2 = st.columns(2)
 
     with col1:
+
         st.metric(
             "Rows",
             f"{len(filtered_df):,}"
         )
 
     with col2:
+
         st.metric(
             "Columns",
             len(filtered_df.columns)
         )
 
+    # ------------------------------------------------------
+    # EXCEL DOWNLOAD
+    # ------------------------------------------------------
+
     create_excel_download(
         filtered_df,
         f"{cfg['table']}.xlsx"
     )
+
+    # ------------------------------------------------------
+    # DATAFRAME
+    # ------------------------------------------------------
 
     st.dataframe(
         filtered_df.head(1000),
@@ -425,6 +595,7 @@ if not df.empty:
     )
 
     if len(filtered_df) > 1000:
+
         st.info(
             f"Showing first 1,000 rows of "
             f"{len(filtered_df):,} available rows."
