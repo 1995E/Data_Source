@@ -1,18 +1,24 @@
 import os
-import re
 import csv
 import json
 import time
+import uuid
 import tempfile
-import sqlite3
-from pathlib import Path
+import logging
+
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pandas as pd
 import requests
 import streamlit as st
 
-from sqlalchemy import create_engine, text, inspect
+from sqlalchemy import (
+    create_engine,
+    text,
+    inspect
+)
+from sqlalchemy.engine import URL
 
 
 # ==========================================================
@@ -20,42 +26,79 @@ from sqlalchemy import create_engine, text, inspect
 # ==========================================================
 
 st.set_page_config(
-    page_title="SCEF Extractor",
+    page_title="SCEF Data Extractor",
     page_icon="📊",
     layout="wide"
 )
 
+logging.basicConfig(level=logging.INFO)
+
+logger = logging.getLogger("SCEF")
+
 
 # ==========================================================
-# 2. DATABASE CONFIGURATION
+# 2. POSTGRESQL DATABASE CONFIGURATION
 # ==========================================================
 
-# Keep the existing SQLite database location.
-# This preserves compatibility with your current application.
+# DATABASE_URL must be configured in Streamlit Secrets.
+#
+# Example:
+#
+# DATABASE_URL =
+# postgresql+psycopg2://USER:PASSWORD@HOST:5432/DB
+#
+# Do not hardcode credentials in the application.
 
-DB_FILE = "scef_data.db"
 
-engine = create_engine(
-    f"sqlite:///{DB_FILE}",
-    connect_args={
-        "timeout": 60,
-        "check_same_thread": False
-    },
-    pool_pre_ping=True
-)
+if "DATABASE_URL" not in st.secrets:
 
-# Number of records displayed per page.
+    st.error(
+        "PostgreSQL connection is not configured. "
+        "Add DATABASE_URL to Streamlit Secrets."
+    )
+
+    st.stop()
+
+
+DATABASE_URL = st.secrets["DATABASE_URL"]
+
+
+@st.cache_resource
+def get_database_engine():
+
+    return create_engine(
+        DATABASE_URL,
+        pool_pre_ping=True,
+        pool_size=2,
+        max_overflow=1,
+        pool_recycle=1800,
+        pool_timeout=30,
+        connect_args={
+            "connect_timeout": 15
+        }
+    )
+
+
+engine = get_database_engine()
+
+
+# ==========================================================
+# 3. PERFORMANCE CONFIGURATION
+# ==========================================================
+
 PAGE_SIZE = 1000
 
-# Number of records written per SQLite batch.
-DB_BATCH_SIZE = 2000
+DB_BATCH_SIZE = 1000
 
-# Number of records processed per CSV export batch.
 CSV_BATCH_SIZE = 5000
+
+MAX_EXPORT_MB = 20
+
+MAX_API_BATCH_SIZE = 5000
 
 
 # ==========================================================
-# 3. API CONFIGURATION
+# 4. SCEF API CONFIGURATION
 # ==========================================================
 
 ORIGIN_URL = (
@@ -63,6 +106,7 @@ ORIGIN_URL = (
 )
 
 COUNTRY = "Angola"
+
 
 CONFIG = {
 
@@ -113,25 +157,60 @@ CONFIG = {
 
 
 # ==========================================================
-# 4. SESSION STATE
+# 5. DATABASE CONNECTION TEST
 # ==========================================================
 
-if "auth_token" not in st.session_state:
-    st.session_state.auth_token = ""
+def test_database_connection():
+
+    try:
+
+        with engine.connect() as conn:
+
+            conn.execute(
+                text("SELECT 1")
+            )
+
+        return True, "Connected"
+
+    except Exception as e:
+
+        logger.error(
+            "Database connection failed: %s",
+            type(e).__name__
+        )
+
+        return False, (
+            "Unable to connect to PostgreSQL. "
+            "Check your database URL, permissions, "
+            "SSL settings, and network access."
+        )
+
+
+connected, connection_message = (
+    test_database_connection()
+)
+
+if not connected:
+
+    st.error(connection_message)
+
+    st.stop()
 
 
 # ==========================================================
-# 5. DATABASE UTILITY FUNCTIONS
+# 6. DATABASE TABLE VALIDATION
 # ==========================================================
+
+ALLOWED_TABLES = {
+    "material_overview",
+    "planned_orders"
+}
+
 
 def validate_table_name(table_name):
 
-    allowed_tables = {
-        "material_overview",
-        "planned_orders"
-    }
+    if table_name not in ALLOWED_TABLES:
 
-    if table_name not in allowed_tables:
         raise ValueError(
             f"Invalid database table: {table_name}"
         )
@@ -141,14 +220,20 @@ def validate_table_name(table_name):
 
 def quote_identifier(identifier):
 
-    return '"' + identifier.replace('"', '""') + '"'
+    return (
+        '"'
+        + identifier.replace('"', '""')
+        + '"'
+    )
 
 
 def table_exists(table_name):
 
     validate_table_name(table_name)
 
-    return inspect(engine).has_table(table_name)
+    return inspect(engine).has_table(
+        table_name
+    )
 
 
 def get_table_columns(table_name):
@@ -160,53 +245,97 @@ def get_table_columns(table_name):
 
     inspector = inspect(engine)
 
-    columns = inspector.get_columns(table_name)
-
     return [
-        col["name"]
-        for col in columns
+        column["name"]
+        for column in inspector.get_columns(
+            table_name
+        )
     ]
 
 
-def get_database_size():
-
-    if not os.path.exists(DB_FILE):
-        return 0.0
-
-    size_bytes = os.path.getsize(DB_FILE)
-
-    # Include SQLite WAL file if present.
-    wal_file = DB_FILE + "-wal"
-
-    if os.path.exists(wal_file):
-        size_bytes += os.path.getsize(wal_file)
-
-    return size_bytes / (1024 * 1024)
-
-
 # ==========================================================
-# 6. DATABASE REFRESH HISTORY
+# 7. INITIALIZE DATABASE
 # ==========================================================
 
 def initialize_database():
 
     with engine.begin() as conn:
 
-        conn.exec_driver_sql(
-            """
-            CREATE TABLE IF NOT EXISTS refresh_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                table_name TEXT,
-                refresh_time TEXT,
-                total_records INTEGER,
-                pages_fetched INTEGER,
-                extraction_complete INTEGER
+        conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS refresh_history (
+
+                    id BIGSERIAL PRIMARY KEY,
+
+                    table_name TEXT NOT NULL,
+
+                    refresh_time TIMESTAMPTZ NOT NULL,
+
+                    total_records BIGINT NOT NULL,
+
+                    pages_fetched INTEGER NOT NULL,
+
+                    extraction_complete BOOLEAN NOT NULL
+
+                )
+                """
             )
-            """
         )
 
 
-initialize_database()
+try:
+
+    initialize_database()
+
+except Exception:
+
+    st.error(
+        "Unable to initialize PostgreSQL tables. "
+        "Check CREATE TABLE permissions."
+    )
+
+    st.stop()
+
+
+# ==========================================================
+# 8. DATABASE INFORMATION
+# ==========================================================
+
+def get_database_size():
+
+    query = text(
+        """
+        SELECT
+            pg_database_size(
+                current_database()
+            ) / 1048576.0
+        """
+    )
+
+    with engine.connect() as conn:
+
+        result = conn.execute(
+            query
+        ).scalar()
+
+    return float(result or 0)
+
+
+def get_available_tables():
+
+    inspector = inspect(engine)
+
+    return inspector.get_table_names()
+
+
+def get_database_name():
+
+    with engine.connect() as conn:
+
+        return conn.execute(
+            text("SELECT current_database()")
+        ).scalar()
 
 
 def get_last_refresh(table_name):
@@ -227,16 +356,16 @@ def get_last_refresh(table_name):
 
     with engine.connect() as conn:
 
-        result = conn.execute(
+        return conn.execute(
             query,
-            {"table_name": table_name}
+            {
+                "table_name": table_name
+            }
         ).fetchone()
-
-    return result
 
 
 # ==========================================================
-# 7. SQL FILTERING
+# 9. SQL SEARCH AND FILTERING
 # ==========================================================
 
 def build_sql_filter(
@@ -254,15 +383,13 @@ def build_sql_filter(
     params = {}
 
     # ------------------------------------------------------
-    # GLOBAL SEARCH ACROSS ALL COLUMNS
+    # GLOBAL SEARCH
     # ------------------------------------------------------
 
     if search_term and search_term.strip():
 
         search_conditions = []
 
-        # Escape SQL LIKE wildcard characters so
-        # user input is treated as literal text.
         escaped_search = (
             search_term.strip()
             .replace("\\", "\\\\")
@@ -270,20 +397,23 @@ def build_sql_filter(
             .replace("_", "\\_")
         )
 
-        for col in columns:
+        for column in columns:
 
-            quoted_col = quote_identifier(col)
+            quoted_column = quote_identifier(
+                column
+            )
 
             search_conditions.append(
-                f"CAST({quoted_col} AS TEXT) "
-                "LIKE :search COLLATE NOCASE "
-                "ESCAPE '\\'"
+                f"CAST({quoted_column} AS TEXT) "
+                "ILIKE :search ESCAPE '\\'"
             )
 
         if search_conditions:
 
             conditions.append(
-                "(" + " OR ".join(search_conditions) + ")"
+                "("
+                + " OR ".join(search_conditions)
+                + ")"
             )
 
             params["search"] = (
@@ -291,44 +421,48 @@ def build_sql_filter(
             )
 
     # ------------------------------------------------------
-    # MRP RECOMMENDATION FILTER
+    # RECOMMENDATION FILTER
     # ------------------------------------------------------
 
     if recommendation != "All":
 
-        rec_cols = [
-            col
-            for col in columns
-            if "recommend" in col.lower()
+        recommendation_columns = [
+            column
+            for column in columns
+            if "recommend" in column.lower()
         ]
 
-        if rec_cols:
+        if recommendation_columns:
 
-            rec_col = quote_identifier(rec_cols[0])
-
-            conditions.append(
-                f"CAST({rec_col} AS TEXT) = :recommendation"
+            recommendation_column = (
+                quote_identifier(
+                    recommendation_columns[0]
+                )
             )
 
-            params["recommendation"] = recommendation
+            conditions.append(
+                f"CAST({recommendation_column} AS TEXT) "
+                "= :recommendation"
+            )
 
-    # ------------------------------------------------------
-    # BUILD WHERE CLAUSE
-    # ------------------------------------------------------
+            params["recommendation"] = (
+                recommendation
+            )
 
     where_clause = ""
 
     if conditions:
 
         where_clause = (
-            " WHERE " + " AND ".join(conditions)
+            " WHERE "
+            + " AND ".join(conditions)
         )
 
     return where_clause, params
 
 
 # ==========================================================
-# 8. COUNT DATABASE RECORDS
+# 10. COUNT DATABASE RECORDS
 # ==========================================================
 
 def count_database_records(
@@ -367,7 +501,7 @@ def count_database_records(
 
 
 # ==========================================================
-# 9. SQL PAGINATION
+# 11. SQL PAGINATION
 # ==========================================================
 
 def load_database_page(
@@ -381,13 +515,22 @@ def load_database_page(
     validate_table_name(table_name)
 
     if not table_exists(table_name):
+
         return pd.DataFrame()
 
-    page_number = max(1, int(page_number))
+    page_number = max(
+        1,
+        int(page_number)
+    )
 
-    page_size = max(1, min(int(page_size), 5000))
+    page_size = max(
+        1,
+        min(int(page_size), 5000)
+    )
 
-    offset = (page_number - 1) * page_size
+    offset = (
+        page_number - 1
+    ) * page_size
 
     where_clause, params = build_sql_filter(
         table_name,
@@ -396,14 +539,34 @@ def load_database_page(
     )
 
     params["limit"] = page_size
+
     params["offset"] = offset
+
+    # PostgreSQL does not support SQLite rowid.
+    #
+    # The imported tables include a dedicated
+    # internal ordering column named _scef_row_id.
+
+    columns = get_table_columns(table_name)
+
+    if "_scef_row_id" in columns:
+
+        order_clause = (
+            'ORDER BY "_scef_row_id"'
+        )
+
+    else:
+
+        # Compatibility with existing imported tables
+        # that do not yet contain an ordering column.
+        order_clause = ""
 
     query = text(
         f"""
         SELECT *
         FROM {quote_identifier(table_name)}
         {where_clause}
-        ORDER BY rowid
+        {order_clause}
         LIMIT :limit
         OFFSET :offset
         """
@@ -411,17 +574,15 @@ def load_database_page(
 
     with engine.connect() as conn:
 
-        df = pd.read_sql_query(
+        return pd.read_sql_query(
             query,
             conn,
             params=params
         )
 
-    return df
-
 
 # ==========================================================
-# 10. MRP RECOMMENDATION OPTIONS
+# 12. RECOMMENDATION OPTIONS
 # ==========================================================
 
 def get_recommendation_options(table_name):
@@ -433,42 +594,44 @@ def get_recommendation_options(table_name):
 
     columns = get_table_columns(table_name)
 
-    rec_cols = [
-        col
-        for col in columns
-        if "recommend" in col.lower()
+    recommendation_columns = [
+        column
+        for column in columns
+        if "recommend" in column.lower()
     ]
 
-    if not rec_cols:
+    if not recommendation_columns:
         return ["All"]
 
-    rec_col = quote_identifier(rec_cols[0])
+    column = quote_identifier(
+        recommendation_columns[0]
+    )
 
     query = text(
         f"""
         SELECT DISTINCT
-            CAST({rec_col} AS TEXT) AS recommendation
+            CAST({column} AS TEXT) AS recommendation
         FROM {quote_identifier(table_name)}
-        WHERE {rec_col} IS NOT NULL
+        WHERE {column} IS NOT NULL
         ORDER BY recommendation
         """
     )
 
     with engine.connect() as conn:
 
-        rows = conn.execute(query).fetchall()
+        rows = conn.execute(
+            query
+        ).fetchall()
 
-    options = [
+    return ["All"] + [
         row[0]
         for row in rows
         if row[0] is not None
     ]
 
-    return ["All"] + options
-
 
 # ==========================================================
-# 11. API AUTHENTICATION
+# 13. API AUTHENTICATION
 # ==========================================================
 
 def build_headers(token, origin):
@@ -477,9 +640,13 @@ def build_headers(token, origin):
 
     return {
 
-        "Authorization": f"Bearer {token.strip()}",
+        "Authorization": (
+            f"Bearer {token.strip()}"
+        ),
 
-        "Accept": "application/json, text/plain, */*",
+        "Accept": (
+            "application/json, text/plain, */*"
+        ),
 
         "Content-Type": "application/json",
 
@@ -488,20 +655,23 @@ def build_headers(token, origin):
         "Referer": f"{origin}/",
 
         "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Mozilla/5.0 "
+            "(Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 "
+            "(KHTML, like Gecko) "
             "Chrome/131.0.0.0 Safari/537.36"
         )
     }
 
 
 # ==========================================================
-# 12. API RESPONSE PARSER
+# 14. API RESPONSE PARSER
 # ==========================================================
 
 def extract_api_items(data):
 
     if isinstance(data, list):
+
         return data
 
     if isinstance(data, dict):
@@ -515,6 +685,7 @@ def extract_api_items(data):
             value = data.get(key)
 
             if isinstance(value, list):
+
                 return value
 
             if isinstance(value, dict):
@@ -525,9 +696,12 @@ def extract_api_items(data):
                     "records"
                 ]:
 
-                    nested = value.get(nested_key)
+                    nested = value.get(
+                        nested_key
+                    )
 
                     if isinstance(nested, list):
+
                         return nested
 
     raise ValueError(
@@ -536,7 +710,7 @@ def extract_api_items(data):
 
 
 # ==========================================================
-# 13. CONVERT API RECORDS FOR SQLITE
+# 15. NORMALIZE API RECORDS
 # ==========================================================
 
 def normalize_api_batch(items):
@@ -546,22 +720,34 @@ def normalize_api_batch(items):
     if df.empty:
         return df
 
-    for col in df.columns:
+    # Store source fields as text for consistent
+    # schema across different API pages.
+    #
+    # This avoids failures when a column contains
+    # different types in different API responses.
 
-        df[col] = df[col].map(
-            lambda value: json.dumps(value)
-            if isinstance(value, (dict, list))
-            else value
+    for column in df.columns:
+
+        df[column] = df[column].map(
+            lambda value: (
+                json.dumps(value, ensure_ascii=False)
+                if isinstance(value, (dict, list))
+                else (
+                    None
+                    if pd.isna(value)
+                    else str(value)
+                )
+            )
         )
 
     return df
 
 
 # ==========================================================
-# 14. BATCH API EXTRACTION TO SQLITE
+# 16. POSTGRESQL BATCH EXTRACTION
 # ==========================================================
 
-def fetch_and_save_to_sqlite(
+def fetch_and_save_to_postgresql(
     url,
     headers,
     country,
@@ -574,13 +760,9 @@ def fetch_and_save_to_sqlite(
 
     validate_table_name(table_name)
 
-    # Use a staging table to protect existing data.
-    # Each refresh gets its own temporary table name.
-    import uuid
-
     staging_table = (
         f"_staging_{table_name}_"
-        f"{uuid.uuid4().hex[:12]}"
+        f"{uuid.uuid4().hex[:10]}"
     )
 
     offset = 0
@@ -589,9 +771,11 @@ def fetch_and_save_to_sqlite(
 
     total_records = 0
 
+    extraction_complete = False
+
     first_batch = True
 
-    extraction_complete = False
+    expected_columns = None
 
     progress = st.progress(0)
 
@@ -603,7 +787,10 @@ def fetch_and_save_to_sqlite(
 
             while True:
 
-                if page_limit > 0 and pages >= page_limit:
+                if (
+                    page_limit > 0
+                    and pages >= page_limit
+                ):
                     break
 
                 payload = {
@@ -649,17 +836,73 @@ def fetch_and_save_to_sqlite(
                 ):
 
                     raise ValueError(
-                        "API returned invalid records."
+                        "Invalid API record format."
                     )
 
                 # ------------------------------------------
-                # CONVERT ONLY CURRENT API PAGE
+                # NORMALIZE CURRENT API PAGE
                 # ------------------------------------------
 
-                batch_df = normalize_api_batch(items)
+                batch_df = normalize_api_batch(
+                    items
+                )
+
+                # Keep a consistent column structure
+                # across all API pages.
+
+                if first_batch:
+
+                    expected_columns = (
+                        batch_df.columns.tolist()
+                    )
+
+                    if "_scef_row_id" in expected_columns:
+
+                        raise ValueError(
+                            "Reserved column name "
+                            "_scef_row_id found in API data."
+                        )
+
+                else:
+
+                    # Stop safely if the API introduces
+                    # previously unseen columns.
+                    new_columns = (
+                        set(batch_df.columns)
+                        - set(expected_columns)
+                    )
+
+                    if new_columns:
+
+                        raise ValueError(
+                            "API schema changed during "
+                            "extraction. New columns: "
+                            + ", ".join(
+                                sorted(new_columns)
+                            )
+                        )
+
+                    batch_df = batch_df.reindex(
+                        columns=expected_columns
+                    )
 
                 # ------------------------------------------
-                # WRITE CURRENT PAGE DIRECTLY TO SQLITE
+                # ADD STABLE ROW IDENTIFIER
+                # ------------------------------------------
+
+                batch_count = len(batch_df)
+
+                batch_df.insert(
+                    0,
+                    "_scef_row_id",
+                    range(
+                        total_records + 1,
+                        total_records + batch_count + 1
+                    )
+                )
+
+                # ------------------------------------------
+                # SAVE CURRENT BATCH TO POSTGRESQL
                 # ------------------------------------------
 
                 with engine.begin() as conn:
@@ -673,24 +916,20 @@ def fetch_and_save_to_sqlite(
                             else "append"
                         ),
                         index=False,
-                        chunksize=DB_BATCH_SIZE
+                        chunksize=DB_BATCH_SIZE,
+                        method="multi"
                     )
 
                 first_batch = False
-
-                batch_count = len(batch_df)
 
                 total_records += batch_count
 
                 pages += 1
 
-                # Release the current batch.
-                del batch_df
-
                 status.text(
                     f"Page {pages:,} | "
                     f"Saved {total_records:,} records "
-                    "to temporary SQLite storage"
+                    "to PostgreSQL staging table"
                 )
 
                 if page_limit > 0:
@@ -707,7 +946,9 @@ def fetch_and_save_to_sqlite(
                         0.99
                     )
 
-                progress.progress(progress_value)
+                progress.progress(
+                    progress_value
+                )
 
                 if len(items) < page_size:
 
@@ -716,15 +957,17 @@ def fetch_and_save_to_sqlite(
 
                 offset += len(items)
 
+                del batch_df
                 del items
                 del data
                 del response
 
                 if delay > 0:
+
                     time.sleep(delay)
 
         # --------------------------------------------------
-        # PROTECT EXISTING DATABASE
+        # VALIDATE EXTRACTION
         # --------------------------------------------------
 
         if total_records == 0:
@@ -737,31 +980,60 @@ def fetch_and_save_to_sqlite(
         if not extraction_complete:
 
             raise ValueError(
-                f"Extraction stopped after {pages:,} pages. "
+                "Extraction incomplete. "
                 "Existing database preserved. "
-                "Set Max Pages to 0 for a complete refresh."
+                "Set Max Pages to 0."
             )
 
         # --------------------------------------------------
-        # REPLACE OLD TABLE ONLY AFTER SUCCESS
+        # CREATE INDEX ON STAGING TABLE
         # --------------------------------------------------
+
+        staging_index = (
+            f"idx_{uuid.uuid4().hex[:12]}"
+        )
 
         with engine.begin() as conn:
 
-            conn.exec_driver_sql(
-                f"""
-                DROP TABLE IF EXISTS
-                {quote_identifier(table_name)}
-                """
+            conn.execute(
+                text(
+                    f"""
+                    CREATE UNIQUE INDEX
+                    {quote_identifier(staging_index)}
+                    ON {quote_identifier(staging_table)}
+                    ("_scef_row_id")
+                    """
+                )
             )
 
-            conn.exec_driver_sql(
-                f"""
-                ALTER TABLE
-                {quote_identifier(staging_table)}
-                RENAME TO
-                {quote_identifier(table_name)}
-                """
+        # --------------------------------------------------
+        # ATOMIC TABLE REPLACEMENT
+        # --------------------------------------------------
+
+        # PostgreSQL supports transactional DDL.
+        # The old table remains available if this
+        # transaction fails.
+
+        with engine.begin() as conn:
+
+            conn.execute(
+                text(
+                    f"""
+                    DROP TABLE IF EXISTS
+                    {quote_identifier(table_name)}
+                    """
+                )
+            )
+
+            conn.execute(
+                text(
+                    f"""
+                    ALTER TABLE
+                    {quote_identifier(staging_table)}
+                    RENAME TO
+                    {quote_identifier(table_name)}
+                    """
+                )
             )
 
             conn.execute(
@@ -785,41 +1057,56 @@ def fetch_and_save_to_sqlite(
                 ),
                 {
                     "table_name": table_name,
+
                     "refresh_time": datetime.now(
                         timezone.utc
-                    ).isoformat(),
+                    ),
+
                     "total_records": total_records,
+
                     "pages_fetched": pages,
-                    "extraction_complete": 1
+
+                    "extraction_complete": True
                 }
             )
 
         progress.progress(1.0)
 
         status.success(
-            f"Completed! {total_records:,} records "
-            "saved successfully."
+            f"{total_records:,} records "
+            "successfully saved to PostgreSQL."
         )
 
         return total_records
 
     except Exception:
 
-        # Remove temporary table if extraction fails.
-        with engine.begin() as conn:
+        # Remove the staging table if extraction fails.
 
-            conn.exec_driver_sql(
-                f"""
-                DROP TABLE IF EXISTS
-                {quote_identifier(staging_table)}
-                """
+        try:
+
+            with engine.begin() as conn:
+
+                conn.execute(
+                    text(
+                        f"""
+                        DROP TABLE IF EXISTS
+                        {quote_identifier(staging_table)}
+                        """
+                    )
+                )
+
+        except Exception:
+
+            logger.exception(
+                "Unable to clean staging table."
             )
 
         raise
 
 
 # ==========================================================
-# 15. CSV EXPORT IN BATCHES
+# 17. CSV EXPORT IN BATCHES
 # ==========================================================
 
 def export_database_to_csv(
@@ -831,6 +1118,7 @@ def export_database_to_csv(
     validate_table_name(table_name)
 
     if not table_exists(table_name):
+
         return None
 
     where_clause, params = build_sql_filter(
@@ -838,9 +1126,6 @@ def export_database_to_csv(
         search_term,
         recommendation
     )
-
-    # Use a temporary file instead of BytesIO.
-    # This avoids storing the entire CSV in RAM.
 
     temp_file = tempfile.NamedTemporaryFile(
         mode="w",
@@ -859,7 +1144,7 @@ def export_database_to_csv(
             SELECT *
             FROM {quote_identifier(table_name)}
             {where_clause}
-            ORDER BY rowid
+            ORDER BY "_scef_row_id"
             """
         )
 
@@ -872,7 +1157,9 @@ def export_database_to_csv(
                 params
             )
 
-            writer = csv.writer(temp_file)
+            writer = csv.writer(
+                temp_file
+            )
 
             writer.writerow(
                 result.keys()
@@ -898,109 +1185,42 @@ def export_database_to_csv(
         temp_file.close()
 
         if os.path.exists(temp_path):
+
             os.remove(temp_path)
 
         raise
 
 
 # ==========================================================
-# 16. STREAMLIT NAVIGATION
+# 18. STREAMLIT NAVIGATION
 # ==========================================================
 
 active_tab = st.segmented_control(
     "Navigation Tabs",
     [
         "Material Overview",
-        "MRP Review"
+        "MRP Review",
+        "Database Information"
     ],
     default="Material Overview"
 )
 
 if active_tab is None:
+
     active_tab = "Material Overview"
 
-cfg = CONFIG[active_tab]
-
-st.title(cfg["title"])
-
 
 # ==========================================================
-# 17. INTERNAL API PARAMETERS
-# ==========================================================
-
-# Hidden from the sidebar.
-
-api_url = cfg["endpoint"]
-
-origin_url = ORIGIN_URL
-
-country = COUNTRY
-
-table_name = cfg["table"]
-
-
-# ==========================================================
-# 18. SIDEBAR
+# 19. SIDEBAR DATABASE STATUS
 # ==========================================================
 
 with st.sidebar:
 
-    st.header("Refresh Data")
+    st.header("PostgreSQL Database")
 
-    auth_token = st.text_input(
-        "Bearer Token",
-        type="password",
-        key="auth_token",
-        help=(
-            "Required only when fetching fresh data. "
-            "Saved records do not require authentication."
-        )
+    st.success(
+        "Connected"
     )
-
-    apply_filter = st.checkbox(
-        "Apply Default Filter",
-        value=False,
-        key=f"filter_{active_tab}"
-    )
-
-    # Limit API batch size to reduce memory pressure.
-    batch_size = st.number_input(
-        "Rows per API Call",
-        min_value=100,
-        max_value=100000,
-        value=1000,
-        step=100,
-        key=f"batch_{active_tab}"
-    )
-
-    max_pages = st.number_input(
-        "Max Pages (0 = All)",
-        min_value=0,
-        max_value=100000,
-        value=0,
-        step=1,
-        key=f"pages_{active_tab}"
-    )
-
-    delay_sec = st.slider(
-        "Delay Between Calls (sec)",
-        min_value=0.0,
-        max_value=2.0,
-        value=0.2,
-        step=0.1,
-        key=f"delay_{active_tab}"
-    )
-
-    refresh_data = st.button(
-        cfg["button"],
-        type="primary",
-        use_container_width=True,
-        key=f"refresh_{active_tab}"
-    )
-
-    st.divider()
-
-    st.subheader("Database Information")
 
     st.metric(
         "Database Size",
@@ -1008,391 +1228,612 @@ with st.sidebar:
     )
 
     st.caption(
-        f"Database: {DB_FILE}"
+        f"Database: {get_database_name()}"
     )
 
-    st.caption(
-        "Saved records are available without "
-        "a Bearer Token."
+    st.divider()
+
+    st.subheader("Available Tables")
+
+    for table in get_available_tables():
+
+        st.write(
+            f"• {table}"
+        )
+
+    st.divider()
+
+    st.info(
+        "This database can be shared with "
+        "other authorized Streamlit applications."
     )
 
 
 # ==========================================================
-# 19. REFRESH DATABASE
+# 20. DATABASE INFORMATION PAGE
 # ==========================================================
 
-if refresh_data:
+if active_tab == "Database Information":
 
-    if not auth_token.strip():
-
-        st.error(
-            "Please provide a valid Bearer Token."
-        )
-
-    else:
-
-        filters = []
-
-        if apply_filter:
-
-            filters = [
-                cfg["default_filter"]
-            ]
-
-        headers = build_headers(
-            token=auth_token,
-            origin=origin_url
-        )
-
-        try:
-
-            with st.spinner(
-                "Extracting and saving SCEF records..."
-            ):
-
-                total_saved = fetch_and_save_to_sqlite(
-                    url=api_url,
-                    headers=headers,
-                    country=country,
-                    filters=filters,
-                    page_size=int(batch_size),
-                    page_limit=int(max_pages),
-                    delay=delay_sec,
-                    table_name=table_name
-                )
-
-            st.success(
-                f"{total_saved:,} records successfully "
-                "saved to SQLite."
-            )
-
-        except requests.exceptions.HTTPError as e:
-
-            status_code = (
-                e.response.status_code
-                if e.response is not None
-                else None
-            )
-
-            if status_code in (401, 403):
-
-                st.error(
-                    "Authentication or authorization failed. "
-                    "Please check your Bearer Token."
-                )
-
-            else:
-
-                st.error(
-                    f"API request failed: {e}"
-                )
-
-        except Exception as e:
-
-            st.error(
-                f"Error refreshing data: {e}"
-            )
-
-            st.info(
-                "Previously saved database records "
-                "have been preserved."
-            )
-
-
-# ==========================================================
-# 20. DATABASE RECORD COUNT
-# ==========================================================
-
-if table_exists(table_name):
-
-    total_records = count_database_records(
-        table_name
+    st.title(
+        "PostgreSQL Database Information"
     )
 
-    st.success(
-        f"{total_records:,} records available "
-        "in the SQLite database."
+    tables = get_available_tables()
+
+    total_records = sum(
+        count_database_records(table)
+        for table in ALLOWED_TABLES
     )
-
-    last_refresh = get_last_refresh(
-        table_name
-    )
-
-    if last_refresh:
-
-        st.caption(
-            "Last successful refresh (UTC): "
-            f"{last_refresh[0]}"
-        )
-
-    # ======================================================
-    # 21. SEARCH AND FILTER
-    # ======================================================
-
-    st.subheader("Search Database")
-
-    col_search, col_filter = st.columns([3, 1])
-
-    with col_search:
-
-        search_term = st.text_input(
-            "Search All Columns",
-            placeholder=(
-                "Material number, description, "
-                "plant, planned order..."
-            ),
-            key=f"search_{active_tab}"
-        )
-
-    recommendation = "All"
-
-    with col_filter:
-
-        if active_tab == "MRP Review":
-
-            options = get_recommendation_options(
-                table_name
-            )
-
-            recommendation = st.selectbox(
-                "Recommendation",
-                options,
-                key=f"recommendation_{active_tab}"
-            )
-
-    # ======================================================
-    # 22. FILTERED RECORD COUNT
-    # ======================================================
-
-    filtered_count = count_database_records(
-        table_name,
-        search_term,
-        recommendation
-    )
-
-    columns = get_table_columns(
-        table_name
-    )
-
-    # ======================================================
-    # 23. KPI METRICS
-    # ======================================================
 
     col1, col2, col3 = st.columns(3)
 
     with col1:
 
         st.metric(
-            "Total Records",
-            f"{total_records:,}"
+            "Database Size",
+            f"{get_database_size():.2f} MB"
         )
 
     with col2:
 
         st.metric(
-            "Filtered Records",
-            f"{filtered_count:,}"
+            "Available Tables",
+            len(tables)
         )
 
     with col3:
 
         st.metric(
-            "Total Columns",
-            len(columns)
+            "Total Business Records",
+            f"{total_records:,}"
         )
 
     st.divider()
 
-    # ======================================================
-    # 24. SQL PAGINATION
-    # ======================================================
-
-    st.subheader("Database Records")
-
-    total_pages = max(
-        1,
-        (filtered_count + PAGE_SIZE - 1) // PAGE_SIZE
+    st.subheader(
+        "Available Database Tables"
     )
 
-    page_key = f"page_{active_tab}"
+    table_information = []
 
-    # Reset pagination when filters change.
-    filter_key = f"last_filter_{active_tab}"
+    for table in tables:
 
-    current_filter = (
-        search_term,
-        recommendation
-    )
+        if table in ALLOWED_TABLES:
 
-    if st.session_state.get(filter_key) != current_filter:
-
-        st.session_state[filter_key] = current_filter
-
-        st.session_state[page_key] = 1
-
-    if page_key not in st.session_state:
-
-        st.session_state[page_key] = 1
-
-    # Clamp page number if result count decreases.
-    if st.session_state[page_key] > total_pages:
-
-        st.session_state[page_key] = total_pages
-
-    page_number = st.number_input(
-        "Page Number",
-        min_value=1,
-        max_value=total_pages,
-        step=1,
-        key=page_key
-    )
-
-    # Retrieve only 1,000 records from SQLite.
-    page_df = load_database_page(
-        table_name=table_name,
-        page_number=page_number,
-        page_size=PAGE_SIZE,
-        search_term=search_term,
-        recommendation=recommendation
-    )
-
-    st.caption(
-        f"Page {page_number:,} of {total_pages:,} | "
-        f"{filtered_count:,} matching records"
-    )
-
-    st.dataframe(
-        page_df,
-        use_container_width=True,
-        height=650,
-        hide_index=True
-    )
-
-    # ======================================================
-    # 25. CSV EXPORT
-    # ======================================================
-
-    st.divider()
-
-    st.subheader("Export Database Records")
-
-    st.caption(
-        "CSV export processes the database in batches "
-        "without loading all records into a DataFrame."
-    )
-
-    export_key = f"export_path_{active_tab}"
-
-    if st.button(
-        "Prepare Filtered CSV",
-        key=f"prepare_csv_{active_tab}"
-    ):
-
-        try:
-
-            with st.spinner(
-                "Preparing CSV export..."
-            ):
-
-                csv_path = export_database_to_csv(
-                    table_name=table_name,
-                    search_term=search_term,
-                    recommendation=recommendation
-                )
-
-            # Remove previous temporary export.
-            old_path = st.session_state.get(export_key)
-
-            if (
-                old_path
-                and old_path != csv_path
-                and os.path.exists(old_path)
-            ):
-                os.remove(old_path)
-
-            st.session_state[export_key] = csv_path
-
-            st.session_state[
-                f"export_filter_{active_tab}"
-            ] = (
-                search_term,
-                recommendation
+            records = count_database_records(
+                table
             )
-
-            st.success(
-                "CSV export prepared successfully."
-            )
-
-        except Exception as e:
-
-            st.error(
-                f"CSV export failed: {e}"
-            )
-
-    csv_path = st.session_state.get(export_key)
-
-    export_filter = st.session_state.get(
-        f"export_filter_{active_tab}"
-    )
-
-    if (
-        csv_path
-        and os.path.exists(csv_path)
-        and export_filter == (
-            search_term,
-            recommendation
-        )
-    ):
-
-        # Streamlit's download button accepts file data.
-        # Reading a very large CSV into bytes would increase
-        # memory usage, so offer the prepared file through
-        # a file-backed download where supported.
-
-        st.caption(
-            f"Prepared CSV size: "
-            f"{os.path.getsize(csv_path) / (1024 * 1024):.2f} MB"
-        )
-
-        st.info(
-            "The CSV has been generated on the server. "
-            "For very large exports, use a server-side "
-            "download endpoint or retrieve the file "
-            "from the server's temporary directory."
-        )
-
-        # Limit in-app downloads to 20 MB to avoid
-        # Streamlit download memory pressure.
-        if os.path.getsize(csv_path) <= 20 * 1024 * 1024:
-
-            with open(csv_path, "rb") as csv_file:
-
-                st.download_button(
-                    "📥 Download Filtered CSV",
-                    data=csv_file.read(),
-                    file_name=f"{table_name}.csv",
-                    mime="text/csv",
-                    use_container_width=True,
-                    key=f"download_csv_{active_tab}"
-                )
 
         else:
 
-            st.warning(
-                "The CSV exceeds the 20 MB in-app "
-                "download threshold. It remains saved "
-                "on the server for retrieval."
-            )
+            records = None
+
+        table_information.append({
+
+            "Table": table,
+
+            "Records": records
+        })
+
+    st.dataframe(
+        pd.DataFrame(table_information),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.divider()
+
+    st.subheader(
+        "Database Refresh History"
+    )
+
+    with engine.connect() as conn:
+
+        history = pd.read_sql_query(
+            text(
+                """
+                SELECT
+                    table_name,
+                    refresh_time,
+                    total_records,
+                    pages_fetched,
+                    extraction_complete
+                FROM refresh_history
+                ORDER BY id DESC
+                LIMIT 100
+                """
+            ),
+            conn
+        )
+
+    st.dataframe(
+        history,
+        use_container_width=True,
+        hide_index=True
+    )
+
+
+# ==========================================================
+# 21. MATERIAL OVERVIEW / MRP REVIEW
+# ==========================================================
 
 else:
 
-    st.warning(
-        "No saved database records found."
+    cfg = CONFIG[active_tab]
+
+    st.title(
+        cfg["title"]
     )
 
-    st.info(
-        "Enter your Bearer Token in the sidebar "
-        "and refresh the dataset. "
-        "After extraction, saved records will be "
-        "available without a Bearer Token."
-    )
+    table_name = cfg["table"]
+
+    api_url = cfg["endpoint"]
+
+    origin_url = ORIGIN_URL
+
+    country = COUNTRY
+
+    # ------------------------------------------------------
+    # API REFRESH SIDEBAR
+    # ------------------------------------------------------
+
+    with st.sidebar:
+
+        st.header(
+            "Refresh SCEF Data"
+        )
+
+        auth_token = st.text_input(
+            "Bearer Token",
+            type="password",
+            key="auth_token",
+            help=(
+                "Required only when fetching "
+                "fresh SCEF data."
+            )
+        )
+
+        apply_filter = st.checkbox(
+            "Apply Default Filter",
+            value=False,
+            key=f"filter_{active_tab}"
+        )
+
+        batch_size = st.number_input(
+            "Rows per API Call",
+            min_value=100,
+            max_value=MAX_API_BATCH_SIZE,
+            value=1000,
+            step=100,
+            key=f"batch_{active_tab}"
+        )
+
+        max_pages = st.number_input(
+            "Max Pages (0 = All)",
+            min_value=0,
+            max_value=100000,
+            value=0,
+            step=1,
+            key=f"pages_{active_tab}"
+        )
+
+        delay_sec = st.slider(
+            "Delay Between Calls (sec)",
+            min_value=0.0,
+            max_value=2.0,
+            value=0.2,
+            step=0.1,
+            key=f"delay_{active_tab}"
+        )
+
+        refresh_data = st.button(
+            cfg["button"],
+            type="primary",
+            use_container_width=True,
+            key=f"refresh_{active_tab}"
+        )
+
+    # ------------------------------------------------------
+    # REFRESH POSTGRESQL DATABASE
+    # ------------------------------------------------------
+
+    if refresh_data:
+
+        if not auth_token.strip():
+
+            st.error(
+                "Please provide a valid Bearer Token."
+            )
+
+        else:
+
+            filters = []
+
+            if apply_filter:
+
+                filters = [
+                    cfg["default_filter"]
+                ]
+
+            headers = build_headers(
+                token=auth_token,
+                origin=origin_url
+            )
+
+            try:
+
+                with st.spinner(
+                    "Extracting SCEF data..."
+                ):
+
+                    total_saved = (
+                        fetch_and_save_to_postgresql(
+                            url=api_url,
+                            headers=headers,
+                            country=country,
+                            filters=filters,
+                            page_size=int(batch_size),
+                            page_limit=int(max_pages),
+                            delay=delay_sec,
+                            table_name=table_name
+                        )
+                    )
+
+                st.success(
+                    f"{total_saved:,} records "
+                    "saved to shared PostgreSQL."
+                )
+
+            except requests.exceptions.HTTPError as e:
+
+                status_code = (
+                    e.response.status_code
+                    if e.response is not None
+                    else None
+                )
+
+                if status_code in (401, 403):
+
+                    st.error(
+                        "SCEF authentication failed. "
+                        "Check your Bearer Token."
+                    )
+
+                else:
+
+                    st.error(
+                        f"API request failed: {e}"
+                    )
+
+            except Exception as e:
+
+                st.error(
+                    f"Database refresh failed: {e}"
+                )
+
+                st.info(
+                    "Previously saved records "
+                    "have been preserved."
+                )
+
+    # ------------------------------------------------------
+    # DISPLAY SAVED DATABASE RECORDS
+    # ------------------------------------------------------
+
+    if table_exists(table_name):
+
+        total_records = count_database_records(
+            table_name
+        )
+
+        st.success(
+            f"{total_records:,} records available "
+            "in shared PostgreSQL."
+        )
+
+        last_refresh = get_last_refresh(
+            table_name
+        )
+
+        if last_refresh:
+
+            st.caption(
+                "Last successful refresh: "
+                f"{last_refresh[0]}"
+            )
+
+        # --------------------------------------------------
+        # SEARCH AND FILTER
+        # --------------------------------------------------
+
+        col_search, col_filter = st.columns(
+            [3, 1]
+        )
+
+        with col_search:
+
+            search_term = st.text_input(
+                "Search All Columns",
+                placeholder=(
+                    "Material number, description, "
+                    "plant, planned order..."
+                ),
+                key=f"search_{active_tab}"
+            )
+
+        recommendation = "All"
+
+        with col_filter:
+
+            if active_tab == "MRP Review":
+
+                options = (
+                    get_recommendation_options(
+                        table_name
+                    )
+                )
+
+                recommendation = st.selectbox(
+                    "Recommendation",
+                    options,
+                    key=f"recommendation_{active_tab}"
+                )
+
+        # --------------------------------------------------
+        # FILTERED RECORD COUNT
+        # --------------------------------------------------
+
+        filtered_count = count_database_records(
+            table_name,
+            search_term,
+            recommendation
+        )
+
+        columns = get_table_columns(
+            table_name
+        )
+
+        # --------------------------------------------------
+        # KPI METRICS
+        # --------------------------------------------------
+
+        col1, col2, col3 = st.columns(3)
+
+        with col1:
+
+            st.metric(
+                "Total Records",
+                f"{total_records:,}"
+            )
+
+        with col2:
+
+            st.metric(
+                "Filtered Records",
+                f"{filtered_count:,}"
+            )
+
+        with col3:
+
+            st.metric(
+                "Total Columns",
+                len(columns)
+            )
+
+        st.divider()
+
+        # --------------------------------------------------
+        # SQL PAGINATION
+        # --------------------------------------------------
+
+        st.subheader(
+            "Database Records"
+        )
+
+        total_pages = max(
+            1,
+            (
+                filtered_count
+                + PAGE_SIZE
+                - 1
+            ) // PAGE_SIZE
+        )
+
+        page_key = (
+            f"page_{active_tab}"
+        )
+
+        filter_key = (
+            f"last_filter_{active_tab}"
+        )
+
+        current_filter = (
+            search_term,
+            recommendation
+        )
+
+        if (
+            st.session_state.get(filter_key)
+            != current_filter
+        ):
+
+            st.session_state[filter_key] = (
+                current_filter
+            )
+
+            st.session_state[page_key] = 1
+
+        if page_key not in st.session_state:
+
+            st.session_state[page_key] = 1
+
+        if (
+            st.session_state[page_key]
+            > total_pages
+        ):
+
+            st.session_state[page_key] = (
+                total_pages
+            )
+
+        page_number = st.number_input(
+            "Page Number",
+            min_value=1,
+            max_value=total_pages,
+            step=1,
+            key=page_key
+        )
+
+        page_df = load_database_page(
+            table_name=table_name,
+            page_number=page_number,
+            page_size=PAGE_SIZE,
+            search_term=search_term,
+            recommendation=recommendation
+        )
+
+        st.caption(
+            f"Page {page_number:,} "
+            f"of {total_pages:,}"
+        )
+
+        st.dataframe(
+            page_df,
+            use_container_width=True,
+            height=650,
+            hide_index=True
+        )
+
+        # --------------------------------------------------
+        # CSV EXPORT
+        # --------------------------------------------------
+
+        st.divider()
+
+        st.subheader(
+            "Export Database Records"
+        )
+
+        export_key = (
+            f"export_path_{active_tab}"
+        )
+
+        export_filter_key = (
+            f"export_filter_{active_tab}"
+        )
+
+        if st.button(
+            "Prepare Filtered CSV",
+            key=f"prepare_csv_{active_tab}"
+        ):
+
+            try:
+
+                with st.spinner(
+                    "Preparing CSV..."
+                ):
+
+                    csv_path = (
+                        export_database_to_csv(
+                            table_name=table_name,
+                            search_term=search_term,
+                            recommendation=recommendation
+                        )
+                    )
+
+                old_path = (
+                    st.session_state.get(
+                        export_key
+                    )
+                )
+
+                if (
+                    old_path
+                    and old_path != csv_path
+                    and os.path.exists(old_path)
+                ):
+
+                    os.remove(old_path)
+
+                st.session_state[export_key] = (
+                    csv_path
+                )
+
+                st.session_state[
+                    export_filter_key
+                ] = (
+                    search_term,
+                    recommendation
+                )
+
+                st.success(
+                    "CSV prepared successfully."
+                )
+
+            except Exception as e:
+
+                st.error(
+                    f"CSV export failed: {e}"
+                )
+
+        csv_path = st.session_state.get(
+            export_key
+        )
+
+        export_filter = st.session_state.get(
+            export_filter_key
+        )
+
+        if (
+            csv_path
+            and os.path.exists(csv_path)
+            and export_filter
+            == (
+                search_term,
+                recommendation
+            )
+        ):
+
+            csv_size_mb = (
+                os.path.getsize(csv_path)
+                / (1024 * 1024)
+            )
+
+            st.caption(
+                f"CSV Size: {csv_size_mb:.2f} MB"
+            )
+
+            if csv_size_mb <= MAX_EXPORT_MB:
+
+                with open(csv_path, "rb") as file:
+
+                    st.download_button(
+                        "📥 Download Filtered CSV",
+                        data=file.read(),
+                        file_name=f"{table_name}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                        key=f"download_{active_tab}"
+                    )
+
+            else:
+
+                st.warning(
+                    "CSV exceeds the configured "
+                    "20 MB in-app download limit. "
+                    "Use a dedicated authenticated "
+                    "file-download service for "
+                    "larger exports."
+                )
+
+    else:
+
+        st.warning(
+            "No records found in PostgreSQL."
+        )
+
+        st.info(
+            "Refresh SCEF data to populate "
+            "the shared PostgreSQL database."
+        )
