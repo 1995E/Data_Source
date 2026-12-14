@@ -6,7 +6,7 @@ import time
 import tempfile
 import uuid
 import math
-
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -18,7 +18,6 @@ from sqlalchemy import (
     text,
     inspect
 )
-from sqlalchemy.engine import URL
 
 
 # ==========================================================
@@ -35,17 +34,6 @@ st.set_page_config(
 # ==========================================================
 # 2. DATABASE CONFIGURATION
 # ==========================================================
-
-# Both Streamlit applications must use the same
-# PostgreSQL DATABASE_URL.
-#
-# Configure DATABASE_URL in Streamlit Cloud Secrets.
-#
-# Example:
-#
-# DATABASE_URL = "postgresql+psycopg2://..."
-#
-# Do not hardcode production credentials.
 
 DATABASE_URL = st.secrets["DATABASE_URL"]
 
@@ -80,7 +68,12 @@ ORIGIN_URL = (
     "https://azrpscefappgwst.scef.iasp.tgscloud.net"
 )
 
+API_BASE = (
+    "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+)
+
 COUNTRY = "Angola"
+
 
 CONFIG = {
 
@@ -89,8 +82,13 @@ CONFIG = {
         "title": "SCEF Material Overview",
 
         "endpoint": (
-            "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+            f"{API_BASE}"
             "/api/v1/material/availability-on-stock"
+        ),
+
+        "export_endpoint": (
+            f"{API_BASE}"
+            "/api/v1/material/availability-on-stock/export"
         ),
 
         "table": "material_overview",
@@ -113,9 +111,10 @@ CONFIG = {
         "title": "SCEF Planned Orders",
 
         "endpoint": (
-            "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
-            "/api/v1/mrp/list"
+            f"{API_BASE}/api/v1/mrp/list"
         ),
+
+        "export_endpoint": None,
 
         "table": "planned_orders",
 
@@ -151,7 +150,6 @@ ALLOWED_TABLES = {
 def validate_table_name(table_name):
 
     if table_name not in ALLOWED_TABLES:
-
         raise ValueError(
             f"Invalid database table: {table_name}"
         )
@@ -191,8 +189,7 @@ def get_table_columns(table_name):
 def get_database_size():
 
     query = text("""
-        SELECT
-            pg_database_size(current_database())
+        SELECT pg_database_size(current_database())
     """)
 
     with engine.connect() as conn:
@@ -271,10 +268,6 @@ def build_sql_filter(
     conditions = []
     params = {}
 
-    # ------------------------------------------------------
-    # GLOBAL SEARCH
-    # ------------------------------------------------------
-
     if search_term and search_term.strip():
 
         search_conditions = []
@@ -301,13 +294,7 @@ def build_sql_filter(
                 "(" + " OR ".join(search_conditions) + ")"
             )
 
-            params["search"] = (
-                f"%{escaped_search}%"
-            )
-
-    # ------------------------------------------------------
-    # RECOMMENDATION FILTER
-    # ------------------------------------------------------
+        params["search"] = f"%{escaped_search}%"
 
     if recommendation != "All":
 
@@ -326,10 +313,6 @@ def build_sql_filter(
             )
 
             params["recommendation"] = recommendation
-
-    # ------------------------------------------------------
-    # BUILD WHERE CLAUSE
-    # ------------------------------------------------------
 
     where_clause = ""
 
@@ -488,17 +471,11 @@ def build_headers(token, origin):
     origin = origin.strip().rstrip("/")
 
     return {
-
         "Authorization": f"Bearer {token.strip()}",
-
         "Accept": "application/json, text/plain, */*",
-
         "Content-Type": "application/json",
-
         "Origin": origin,
-
         "Referer": f"{origin}/",
-
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -521,7 +498,8 @@ def extract_api_items(data):
         for key in [
             "items",
             "data",
-            "results"
+            "results",
+            "records"
         ]:
 
             value = data.get(key)
@@ -534,7 +512,8 @@ def extract_api_items(data):
                 for nested_key in [
                     "items",
                     "results",
-                    "records"
+                    "records",
+                    "content"
                 ]:
 
                     nested = value.get(nested_key)
@@ -548,7 +527,696 @@ def extract_api_items(data):
 
 
 # ==========================================================
-# 14. NORMALIZE API RECORDS
+# 14. MATERIAL PRICE CONFIGURATION
+# ==========================================================
+
+# These aliases must be checked against the actual
+# SCEF API response.
+#
+# The screenshot shows the export URL, but not the
+# JSON field names or the export file structure.
+
+MATERIAL_PRICE_COLUMN = "Material Price"
+
+
+PRICE_ALIASES = [
+    "materialPrice",
+    "material_price",
+    "Material Price",
+    "unitPrice",
+    "unit_price",
+    "Unit Price",
+    "stockUnitPrice",
+    "stock_unit_price",
+    "standardPrice",
+    "standard_price",
+    "movingAveragePrice",
+    "moving_average_price",
+    "price",
+    "Price"
+]
+
+
+STOCK_QUANTITY_ALIASES = [
+    "stockQuantity",
+    "stock_quantity",
+    "Stock Quantity",
+    "quantityInStock",
+    "quantity_in_stock",
+    "availableStock",
+    "available_stock",
+    "availableQuantity",
+    "available_quantity",
+    "unrestrictedStock",
+    "unrestricted_stock",
+    "totalStock",
+    "total_stock",
+    "quantity",
+    "Quantity"
+]
+
+
+STOCK_VALUE_ALIASES = [
+    "stockValue",
+    "stock_value",
+    "Stock Value",
+    "totalStockValue",
+    "total_stock_value",
+    "inventoryValue",
+    "inventory_value",
+    "totalValue",
+    "total_value",
+    "value",
+    "Value"
+]
+
+
+MATERIAL_ID_ALIASES = [
+    "materialNumber",
+    "material_number",
+    "materialCode",
+    "material_code",
+    "material",
+    "Material",
+    "Material Number",
+    "materialId",
+    "material_id"
+]
+
+
+PLANT_ALIASES = [
+    "plant",
+    "Plant",
+    "plantCode",
+    "plant_code",
+    "Plant Code",
+    "site",
+    "Site"
+]
+
+
+STOCK_RECORD_ALIASES = [
+    "stocks",
+    "stockDetails",
+    "stock_details",
+    "stockRecords",
+    "stock_records",
+    "stockByPlant",
+    "stock_by_plant",
+    "plantStocks",
+    "plant_stocks",
+    "availability",
+    "availabilities",
+    "inventory",
+    "inventories"
+]
+
+
+# ==========================================================
+# 15. MATERIAL PRICE UTILITY FUNCTIONS
+# ==========================================================
+
+def normalize_field_name(value):
+
+    return re.sub(
+        r"[^a-z0-9]",
+        "",
+        str(value).lower()
+    )
+
+
+def is_missing(value):
+
+    if value is None:
+        return True
+
+    if isinstance(value, str):
+        return value.strip().lower() in {
+            "",
+            "none",
+            "null",
+            "nan",
+            "n/a"
+        }
+
+    try:
+        result = pd.isna(value)
+
+        if isinstance(result, bool):
+            return result
+
+    except (TypeError, ValueError):
+        pass
+
+    return False
+
+
+def get_field(record, aliases):
+
+    if not isinstance(record, dict):
+        return None
+
+    lookup = {
+        normalize_field_name(key): value
+        for key, value in record.items()
+    }
+
+    for alias in aliases:
+
+        key = normalize_field_name(alias)
+
+        if key in lookup:
+
+            value = lookup[key]
+
+            if not is_missing(value):
+                return value
+
+    return None
+
+
+def to_decimal(value):
+
+    if is_missing(value):
+        return None
+
+    if isinstance(value, bool):
+        return None
+
+    if isinstance(value, (dict, list)):
+        return None
+
+    try:
+
+        if isinstance(value, (int, float, Decimal)):
+
+            number = Decimal(str(value))
+
+        else:
+
+            cleaned = str(value).strip()
+
+            cleaned = cleaned.replace(
+                "\u00a0",
+                ""
+            )
+
+            cleaned = cleaned.replace(
+                " ",
+                ""
+            )
+
+            # Remove common currency symbols.
+            cleaned = re.sub(
+                r"[^\d,.\-+]",
+                "",
+                cleaned
+            )
+
+            if not cleaned:
+                return None
+
+            # Handle common decimal conventions.
+            if "," in cleaned and "." in cleaned:
+
+                if cleaned.rfind(",") > cleaned.rfind("."):
+
+                    cleaned = (
+                        cleaned.replace(".", "")
+                        .replace(",", ".")
+                    )
+
+                else:
+
+                    cleaned = cleaned.replace(",", "")
+
+            elif "," in cleaned:
+
+                cleaned = cleaned.replace(",", ".")
+
+            number = Decimal(cleaned)
+
+        if not number.is_finite():
+            return None
+
+        return number
+
+    except (
+        InvalidOperation,
+        ValueError,
+        TypeError
+    ):
+        return None
+
+
+def decimal_to_text(value):
+
+    if value is None:
+        return None
+
+    return format(value, "f")
+
+
+def has_nonzero_stock(record):
+
+    quantity = to_decimal(
+        get_field(
+            record,
+            STOCK_QUANTITY_ALIASES
+        )
+    )
+
+    value = to_decimal(
+        get_field(
+            record,
+            STOCK_VALUE_ALIASES
+        )
+    )
+
+    quantity_nonzero = (
+        quantity is not None
+        and quantity != 0
+    )
+
+    value_nonzero = (
+        value is not None
+        and value != 0
+    )
+
+    return quantity_nonzero or value_nonzero
+
+
+def stock_priority(record):
+
+    quantity = to_decimal(
+        get_field(
+            record,
+            STOCK_QUANTITY_ALIASES
+        )
+    )
+
+    value = to_decimal(
+        get_field(
+            record,
+            STOCK_VALUE_ALIASES
+        )
+    )
+
+    quantity_nonzero = (
+        quantity is not None
+        and quantity != 0
+    )
+
+    value_nonzero = (
+        value is not None
+        and value != 0
+    )
+
+    if quantity_nonzero and value_nonzero:
+        return 2
+
+    if quantity_nonzero or value_nonzero:
+        return 1
+
+    return 0
+
+
+def calculate_material_price(record):
+
+    if not isinstance(record, dict):
+        return None
+
+    # Only select prices from records where
+    # quantity OR stock value is nonzero.
+
+    if not has_nonzero_stock(record):
+        return None
+
+    price = to_decimal(
+        get_field(
+            record,
+            PRICE_ALIASES
+        )
+    )
+
+    if price is not None:
+        return price
+
+    # Fallback calculation:
+    #
+    # Unit price = Stock value / Stock quantity
+    #
+    # Only when stock quantity is not zero.
+
+    quantity = to_decimal(
+        get_field(
+            record,
+            STOCK_QUANTITY_ALIASES
+        )
+    )
+
+    value = to_decimal(
+        get_field(
+            record,
+            STOCK_VALUE_ALIASES
+        )
+    )
+
+    if (
+        quantity is not None
+        and quantity != 0
+        and value is not None
+    ):
+
+        return value / quantity
+
+    return None
+
+
+def extract_nested_stock_records(record):
+
+    stock_records = []
+
+    if not isinstance(record, dict):
+        return stock_records
+
+    alias_set = {
+        normalize_field_name(alias)
+        for alias in STOCK_RECORD_ALIASES
+    }
+
+    for key, value in record.items():
+
+        normalized_key = normalize_field_name(key)
+
+        if normalized_key not in alias_set:
+            continue
+
+        if isinstance(value, list):
+
+            stock_records.extend(
+                item
+                for item in value
+                if isinstance(item, dict)
+            )
+
+        elif isinstance(value, dict):
+
+            stock_records.append(value)
+
+    return stock_records
+
+
+def select_material_price(record):
+
+    if not isinstance(record, dict):
+        return None
+
+    candidates = [record]
+
+    candidates.extend(
+        extract_nested_stock_records(record)
+    )
+
+    # Prioritize stock records containing both
+    # nonzero quantity and stock value.
+
+    candidates = sorted(
+        candidates,
+        key=stock_priority,
+        reverse=True
+    )
+
+    for candidate in candidates:
+
+        price = calculate_material_price(candidate)
+
+        if price is not None:
+            return decimal_to_text(price)
+
+    return None
+
+
+def add_material_price(items):
+
+    enriched_items = []
+
+    for item in items:
+
+        record = item.copy()
+
+        record[MATERIAL_PRICE_COLUMN] = (
+            select_material_price(record)
+        )
+
+        enriched_items.append(record)
+
+    return enriched_items
+
+
+# ==========================================================
+# 16. OPTIONAL EXPORT ENDPOINT SUPPORT
+# ==========================================================
+
+# The screenshot shows:
+#
+# GET /api/v1/material/availability-on-stock/export
+#     ?country=Angola
+#
+# The response format is not visible.
+#
+# This implementation supports JSON and CSV responses.
+# It does not assume the endpoint returns a particular
+# file format.
+#
+# Export data can be used to supplement prices when
+# the regular availability endpoint does not expose them.
+
+
+def fetch_material_export(
+    session,
+    headers,
+    country
+):
+
+    export_url = CONFIG[
+        "Material Overview"
+    ]["export_endpoint"]
+
+    response = session.get(
+        export_url,
+        headers=headers,
+        params={
+            "country": country
+        },
+        timeout=180
+    )
+
+    response.raise_for_status()
+
+    content_type = (
+        response.headers.get(
+            "Content-Type",
+            ""
+        ).lower()
+    )
+
+    content = response.content
+
+    if not content:
+        raise ValueError(
+            "Material export returned an empty response."
+        )
+
+    # JSON response
+
+    if (
+        "json" in content_type
+        or content.lstrip().startswith((b"{", b"["))
+    ):
+
+        data = response.json()
+
+        return extract_api_items(data)
+
+    # CSV response
+
+    if (
+        "csv" in content_type
+        or content.lstrip().startswith(b"\xef\xbb\xbf")
+        or (
+            "text/plain" in content_type
+            and b"," in content[:1000]
+        )
+    ):
+
+        from io import BytesIO
+
+        df = pd.read_csv(
+            BytesIO(content),
+            dtype=str,
+            sep=None,
+            engine="python"
+        )
+
+        return df.to_dict(
+            orient="records"
+        )
+
+    # Excel export support.
+    #
+    # Requires openpyxl in requirements.txt.
+
+    if (
+        "spreadsheet" in content_type
+        or "excel" in content_type
+        or content.startswith(b"PK\x03\x04")
+    ):
+
+        from io import BytesIO
+
+        df = pd.read_excel(
+            BytesIO(content),
+            dtype=str,
+            engine="openpyxl"
+        )
+
+        return df.to_dict(
+            orient="records"
+        )
+
+    raise ValueError(
+        "Unsupported material export format. "
+        f"Content-Type: {content_type}. "
+        "Inspect the export response in browser "
+        "Developer Tools."
+    )
+
+
+# ==========================================================
+# 17. EXPORT PRICE LOOKUP
+# ==========================================================
+
+def build_material_price_lookup(export_items):
+
+    lookup = {}
+
+    for item in export_items:
+
+        if not isinstance(item, dict):
+            continue
+
+        material = get_field(
+            item,
+            MATERIAL_ID_ALIASES
+        )
+
+        plant = get_field(
+            item,
+            PLANT_ALIASES
+        )
+
+        if is_missing(material):
+            continue
+
+        price = select_material_price(item)
+
+        if price is None:
+            continue
+
+        material_key = str(material).strip()
+
+        plant_key = (
+            ""
+            if is_missing(plant)
+            else str(plant).strip()
+        )
+
+        key = (
+            material_key,
+            plant_key
+        )
+
+        priority = stock_priority(item)
+
+        existing = lookup.get(key)
+
+        if (
+            existing is None
+            or priority > existing["priority"]
+        ):
+
+            lookup[key] = {
+                "price": price,
+                "priority": priority
+            }
+
+    return lookup
+
+
+def enrich_with_export_prices(
+    items,
+    price_lookup
+):
+
+    enriched = []
+
+    for item in items:
+
+        record = item.copy()
+
+        current_price = record.get(
+            MATERIAL_PRICE_COLUMN
+        )
+
+        if not is_missing(current_price):
+
+            enriched.append(record)
+            continue
+
+        material = get_field(
+            record,
+            MATERIAL_ID_ALIASES
+        )
+
+        plant = get_field(
+            record,
+            PLANT_ALIASES
+        )
+
+        if is_missing(material):
+
+            enriched.append(record)
+            continue
+
+        material_key = str(material).strip()
+
+        plant_key = (
+            ""
+            if is_missing(plant)
+            else str(plant).strip()
+        )
+
+        key = (
+            material_key,
+            plant_key
+        )
+
+        match = price_lookup.get(key)
+
+        if match is not None:
+
+            record[MATERIAL_PRICE_COLUMN] = (
+                match["price"]
+            )
+
+        enriched.append(record)
+
+    return enriched
+
+
+# ==========================================================
+# 18. NORMALIZE API RECORDS
 # ==========================================================
 
 def normalize_api_batch(items):
@@ -561,23 +1229,25 @@ def normalize_api_batch(items):
     for col in df.columns:
 
         df[col] = df[col].map(
-            lambda value: json.dumps(value)
-            if isinstance(value, (dict, list))
-            else value
+            lambda value: (
+                json.dumps(
+                    value,
+                    ensure_ascii=False,
+                    default=str
+                )
+                if isinstance(value, (dict, list))
+                else value
+            )
         )
 
-    # Store extracted values as text to avoid
-    # type conflicts between API pages.
-    #
-    # This also preserves leading zeros in
-    # material numbers and other identifiers.
+    # Preserve identifiers and avoid type conflicts.
 
     for col in df.columns:
 
         df[col] = df[col].map(
             lambda value: (
                 None
-                if value is None
+                if is_missing(value)
                 else str(value)
             )
         )
@@ -586,7 +1256,7 @@ def normalize_api_batch(items):
 
 
 # ==========================================================
-# 15. API EXTRACTION TO POSTGRESQL
+# 19. API EXTRACTION TO POSTGRESQL
 # ==========================================================
 
 def fetch_and_save_to_postgresql(
@@ -597,7 +1267,8 @@ def fetch_and_save_to_postgresql(
     page_size,
     page_limit,
     delay,
-    table_name
+    table_name,
+    use_export_prices=False
 ):
 
     validate_table_name(table_name)
@@ -616,6 +1287,8 @@ def fetch_and_save_to_postgresql(
 
     all_columns = []
 
+    price_lookup = {}
+
     progress = st.progress(0)
     status = st.empty()
 
@@ -623,27 +1296,73 @@ def fetch_and_save_to_postgresql(
 
         with requests.Session() as session:
 
+            # ------------------------------------------
+            # OPTIONAL MATERIAL EXPORT
+            # ------------------------------------------
+
+            if (
+                table_name == "material_overview"
+                and use_export_prices
+            ):
+
+                status.info(
+                    "Reading material export for "
+                    "additional price information..."
+                )
+
+                try:
+
+                    export_items = fetch_material_export(
+                        session=session,
+                        headers=headers,
+                        country=country
+                    )
+
+                    price_lookup = (
+                        build_material_price_lookup(
+                            export_items
+                        )
+                    )
+
+                    status.info(
+                        f"Loaded {len(price_lookup):,} "
+                        "material/plant price references."
+                    )
+
+                    del export_items
+
+                except Exception as export_error:
+
+                    # Preserve primary extraction.
+                    # Prices may still be available
+                    # in the main API response.
+
+                    st.warning(
+                        "Material export could not be "
+                        "used for price enrichment: "
+                        f"{export_error}"
+                    )
+
+            # ------------------------------------------
+            # MAIN API EXTRACTION
+            # ------------------------------------------
+
             while True:
 
-                if page_limit > 0 and pages >= page_limit:
+                if (
+                    page_limit > 0
+                    and pages >= page_limit
+                ):
                     break
 
                 payload = {
-
                     "apiName": None,
-
                     "count": int(page_size),
-
                     "country": country,
-
                     "currentFilters": filters,
-
                     "offset": offset,
-
                     "sortColumn": None,
-
                     "sortDirection": None,
-
                     "viewName": None
                 }
 
@@ -674,22 +1393,42 @@ def fetch_and_save_to_postgresql(
                         "API returned invalid records."
                     )
 
+                # --------------------------------------
+                # MATERIAL PRICE ENRICHMENT
+                # --------------------------------------
+
+                if table_name == "material_overview":
+
+                    items = add_material_price(items)
+
+                    if price_lookup:
+
+                        items = enrich_with_export_prices(
+                            items,
+                            price_lookup
+                        )
+
                 batch_df = normalize_api_batch(items)
 
-                # ------------------------------------------
+                # --------------------------------------
                 # CREATE STAGING TABLE
-                # ------------------------------------------
+                # --------------------------------------
 
                 if not staging_created:
 
-                    all_columns = list(batch_df.columns)
+                    all_columns = list(
+                        batch_df.columns
+                    )
 
                     if not all_columns:
+
                         raise ValueError(
-                            "API returned records without columns."
+                            "API returned records "
+                            "without columns."
                         )
 
                     if "_scef_row_id" in all_columns:
+
                         raise ValueError(
                             "Reserved column name conflict: "
                             "_scef_row_id"
@@ -715,9 +1454,9 @@ def fetch_and_save_to_postgresql(
 
                     staging_created = True
 
-                # ------------------------------------------
-                # SUPPORT NEW COLUMNS IN LATER PAGES
-                # ------------------------------------------
+                # --------------------------------------
+                # SUPPORT NEW COLUMNS
+                # --------------------------------------
 
                 new_columns = [
                     col
@@ -740,9 +1479,9 @@ def fetch_and_save_to_postgresql(
 
                     all_columns.extend(new_columns)
 
-                # ------------------------------------------
+                # --------------------------------------
                 # WRITE BATCH TO POSTGRESQL
-                # ------------------------------------------
+                # --------------------------------------
 
                 batch_df = batch_df.reindex(
                     columns=all_columns
@@ -824,15 +1563,7 @@ def fetch_and_save_to_postgresql(
         # ATOMIC TABLE REPLACEMENT
         # --------------------------------------------------
 
-        # Readers continue using the existing table until
-        # the replacement transaction commits.
-        #
-        # PostgreSQL transactional DDL protects the
-        # previous dataset if replacement fails.
-
         with engine.begin() as conn:
-
-            # Serialize refreshes for the same dataset.
 
             conn.execute(
                 text("""
@@ -840,7 +1571,9 @@ def fetch_and_save_to_postgresql(
                         hashtext(:table_name)
                     )
                 """),
-                {"table_name": table_name}
+                {
+                    "table_name": table_name
+                }
             )
 
             conn.execute(text(f"""
@@ -894,8 +1627,6 @@ def fetch_and_save_to_postgresql(
 
     except Exception:
 
-        # Remove temporary table after extraction failure.
-
         if staging_created:
 
             with engine.begin() as conn:
@@ -909,7 +1640,7 @@ def fetch_and_save_to_postgresql(
 
 
 # ==========================================================
-# 16. CSV EXPORT
+# 20. CSV EXPORT
 # ==========================================================
 
 def export_database_to_csv(
@@ -987,7 +1718,58 @@ def export_database_to_csv(
 
 
 # ==========================================================
-# 17. STREAMLIT NAVIGATION
+# 21. MATERIAL PRICE STATISTICS
+# ==========================================================
+
+def get_material_price_statistics():
+
+    table_name = "material_overview"
+
+    if not table_exists(table_name):
+        return {
+            "priced": 0,
+            "missing": 0
+        }
+
+    columns = get_table_columns(table_name)
+
+    if MATERIAL_PRICE_COLUMN not in columns:
+        return {
+            "priced": 0,
+            "missing": 0
+        }
+
+    price_col = quote_identifier(
+        MATERIAL_PRICE_COLUMN
+    )
+
+    query = text(f"""
+        SELECT
+            COUNT(*) FILTER (
+                WHERE {price_col} IS NOT NULL
+                  AND TRIM({price_col}) <> ''
+            ) AS priced,
+
+            COUNT(*) FILTER (
+                WHERE {price_col} IS NULL
+                   OR TRIM({price_col}) = ''
+            ) AS missing
+
+        FROM material_overview
+    """)
+
+    with engine.connect() as conn:
+
+        row = conn.execute(query).fetchone()
+
+    return {
+        "priced": int(row[0] or 0),
+        "missing": int(row[1] or 0)
+    }
+
+
+# ==========================================================
+# 22. STREAMLIT NAVIGATION
 # ==========================================================
 
 active_tab = st.segmented_control(
@@ -1008,7 +1790,7 @@ st.title(cfg["title"])
 
 
 # ==========================================================
-# 18. INTERNAL API PARAMETERS
+# 23. INTERNAL API PARAMETERS
 # ==========================================================
 
 api_url = cfg["endpoint"]
@@ -1021,7 +1803,7 @@ table_name = cfg["table"]
 
 
 # ==========================================================
-# 19. SIDEBAR
+# 24. SIDEBAR
 # ==========================================================
 
 with st.sidebar:
@@ -1071,6 +1853,38 @@ with st.sidebar:
         key=f"delay_{active_tab}"
     )
 
+    # ------------------------------------------------------
+    # MATERIAL PRICE OPTION
+    # ------------------------------------------------------
+
+    use_export_prices = False
+
+    if active_tab == "Material Overview":
+
+        st.divider()
+
+        st.subheader("Material Price")
+
+        use_export_prices = st.checkbox(
+            "Use Material Export for Prices",
+            value=True,
+            key="use_material_export",
+            help=(
+                "Uses the SCEF material export endpoint "
+                "to supplement material prices. "
+                "Requires a supported export format "
+                "and matching material/plant fields."
+            )
+        )
+
+        st.caption(
+            "Material Price is selected only from "
+            "records with nonzero stock quantity "
+            "or nonzero stock value."
+        )
+
+    st.divider()
+
     refresh_data = st.button(
         cfg["button"],
         type="primary",
@@ -1104,7 +1918,7 @@ with st.sidebar:
 
 
 # ==========================================================
-# 20. REFRESH DATABASE
+# 25. REFRESH DATABASE
 # ==========================================================
 
 if refresh_data:
@@ -1136,15 +1950,18 @@ if refresh_data:
                 "Extracting and saving SCEF records..."
             ):
 
-                total_saved = fetch_and_save_to_postgresql(
-                    url=api_url,
-                    headers=headers,
-                    country=country,
-                    filters=filters,
-                    page_size=int(batch_size),
-                    page_limit=int(max_pages),
-                    delay=delay_sec,
-                    table_name=table_name
+                total_saved = (
+                    fetch_and_save_to_postgresql(
+                        url=api_url,
+                        headers=headers,
+                        country=country,
+                        filters=filters,
+                        page_size=int(batch_size),
+                        page_limit=int(max_pages),
+                        delay=delay_sec,
+                        table_name=table_name,
+                        use_export_prices=use_export_prices
+                    )
                 )
 
             st.success(
@@ -1186,7 +2003,7 @@ if refresh_data:
 
 
 # ==========================================================
-# 21. DATABASE RECORD COUNT
+# 26. DATABASE RECORD COUNT
 # ==========================================================
 
 if table_exists(table_name):
@@ -1212,7 +2029,7 @@ if table_exists(table_name):
         )
 
     # ======================================================
-    # 22. SEARCH AND FILTER
+    # 27. SEARCH AND FILTER
     # ======================================================
 
     st.subheader("Search Database")
@@ -1247,7 +2064,7 @@ if table_exists(table_name):
             )
 
     # ======================================================
-    # 23. FILTERED RECORD COUNT
+    # 28. FILTERED RECORD COUNT
     # ======================================================
 
     filtered_count = count_database_records(
@@ -1261,7 +2078,7 @@ if table_exists(table_name):
     )
 
     # ======================================================
-    # 24. KPI METRICS
+    # 29. KPI METRICS
     # ======================================================
 
     col1, col2, col3 = st.columns(3)
@@ -1285,14 +2102,70 @@ if table_exists(table_name):
         st.metric(
             "Total Columns",
             len(columns) - (
-                1 if "_scef_row_id" in columns else 0
+                1
+                if "_scef_row_id" in columns
+                else 0
             )
         )
+
+    # ======================================================
+    # 30. MATERIAL PRICE KPI
+    # ======================================================
+
+    if active_tab == "Material Overview":
+
+        st.divider()
+
+        st.subheader("Material Price Overview")
+
+        price_stats = (
+            get_material_price_statistics()
+        )
+
+        priced = price_stats["priced"]
+        missing = price_stats["missing"]
+
+        coverage = (
+            priced / total_records * 100
+            if total_records > 0
+            else 0
+        )
+
+        p1, p2, p3 = st.columns(3)
+
+        with p1:
+
+            st.metric(
+                "Materials With Price",
+                f"{priced:,}"
+            )
+
+        with p2:
+
+            st.metric(
+                "Materials Without Price",
+                f"{missing:,}"
+            )
+
+        with p3:
+
+            st.metric(
+                "Price Coverage",
+                f"{coverage:.1f}%"
+            )
+
+        if MATERIAL_PRICE_COLUMN not in columns:
+
+            st.info(
+                "Material Price column is not yet "
+                "available. Refresh Material Overview "
+                "to create it."
+            )
 
     st.divider()
 
     # ======================================================
-    # 25. SQL PAGINATION
+    # 31. SQL PAGINATION
     # ======================================================
 
     st.subheader("Database Records")
@@ -1311,9 +2184,14 @@ if table_exists(table_name):
         recommendation
     )
 
-    if st.session_state.get(filter_key) != current_filter:
+    if (
+        st.session_state.get(filter_key)
+        != current_filter
+    ):
 
-        st.session_state[filter_key] = current_filter
+        st.session_state[filter_key] = (
+            current_filter
+        )
 
         st.session_state[page_key] = 1
 
@@ -1346,6 +2224,39 @@ if table_exists(table_name):
         errors="ignore"
     )
 
+    # ------------------------------------------------------
+    # MATERIAL PRICE DISPLAY
+    # ------------------------------------------------------
+
+    if (
+        active_tab == "Material Overview"
+        and MATERIAL_PRICE_COLUMN in page_df.columns
+    ):
+
+        # Move Material Price near the beginning.
+
+        display_columns = list(
+            page_df.columns
+        )
+
+        display_columns.remove(
+            MATERIAL_PRICE_COLUMN
+        )
+
+        insert_position = min(
+            3,
+            len(display_columns)
+        )
+
+        display_columns.insert(
+            insert_position,
+            MATERIAL_PRICE_COLUMN
+        )
+
+        page_df = page_df[
+            display_columns
+        ]
+
     st.caption(
         f"Page {page_number:,} of {total_pages:,} | "
         f"{filtered_count:,} matching records"
@@ -1359,7 +2270,7 @@ if table_exists(table_name):
     )
 
     # ======================================================
-    # 26. CSV EXPORT
+    # 32. CSV EXPORT
     # ======================================================
 
     st.divider()
@@ -1390,7 +2301,9 @@ if table_exists(table_name):
                     recommendation=recommendation
                 )
 
-            old_path = st.session_state.get(export_key)
+            old_path = st.session_state.get(
+                export_key
+            )
 
             if (
                 old_path
@@ -1400,7 +2313,9 @@ if table_exists(table_name):
 
                 os.remove(old_path)
 
-            st.session_state[export_key] = csv_path
+            st.session_state[export_key] = (
+                csv_path
+            )
 
             st.session_state[
                 f"export_filter_{active_tab}"
@@ -1419,7 +2334,9 @@ if table_exists(table_name):
                 f"CSV export failed: {e}"
             )
 
-    csv_path = st.session_state.get(export_key)
+    csv_path = st.session_state.get(
+        export_key
+    )
 
     export_filter = st.session_state.get(
         f"export_filter_{active_tab}"
@@ -1434,7 +2351,9 @@ if table_exists(table_name):
         )
     ):
 
-        csv_size = os.path.getsize(csv_path)
+        csv_size = os.path.getsize(
+            csv_path
+        )
 
         st.caption(
             f"Prepared CSV size: "
