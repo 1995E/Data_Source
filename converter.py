@@ -967,7 +967,7 @@ with st.sidebar:
     batch_size = st.number_input(
         "Rows per API Call",
         min_value=100,
-        max_value=5000,
+        max_value=100000,
         value=1000,
         step=100,
         key=f"batch_{active_tab}"
