@@ -391,7 +391,7 @@ with st.sidebar:
     batch_size = st.number_input(
         "Rows per Call",
         min_value=100,
-        max_value=500000,
+        max_value=1000000,
         value=1000,
         step=100,
         key=f"batch_{active_tab}"
