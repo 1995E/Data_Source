@@ -4,15 +4,21 @@ import csv
 import json
 import time
 import tempfile
-import sqlite3
-from pathlib import Path
+import uuid
+import math
+
 from datetime import datetime, timezone
 
 import pandas as pd
 import requests
 import streamlit as st
 
-from sqlalchemy import create_engine, text, inspect
+from sqlalchemy import (
+    create_engine,
+    text,
+    inspect
+)
+from sqlalchemy.engine import URL
 
 
 # ==========================================================
@@ -30,28 +36,40 @@ st.set_page_config(
 # 2. DATABASE CONFIGURATION
 # ==========================================================
 
-# Keep the existing SQLite database location.
-# This preserves compatibility with your current application.
+# Both Streamlit applications must use the same
+# PostgreSQL DATABASE_URL.
+#
+# Configure DATABASE_URL in Streamlit Cloud Secrets.
+#
+# Example:
+#
+# DATABASE_URL = "postgresql+psycopg2://..."
+#
+# Do not hardcode production credentials.
 
-DB_FILE = "scef_data.db"
+DATABASE_URL = st.secrets["DATABASE_URL"]
 
-engine = create_engine(
-    f"sqlite:///{DB_FILE}",
-    connect_args={
-        "timeout": 60,
-        "check_same_thread": False
-    },
-    pool_pre_ping=True
-)
-
-# Number of records displayed per page.
 PAGE_SIZE = 1000
-
-# Number of records written per SQLite batch.
 DB_BATCH_SIZE = 2000
-
-# Number of records processed per CSV export batch.
 CSV_BATCH_SIZE = 5000
+
+
+@st.cache_resource
+def get_engine():
+
+    return create_engine(
+        DATABASE_URL,
+        pool_pre_ping=True,
+        pool_recycle=1800,
+        pool_size=3,
+        max_overflow=2,
+        connect_args={
+            "connect_timeout": 30
+        }
+    )
+
+
+engine = get_engine()
 
 
 # ==========================================================
@@ -124,14 +142,16 @@ if "auth_token" not in st.session_state:
 # 5. DATABASE UTILITY FUNCTIONS
 # ==========================================================
 
+ALLOWED_TABLES = {
+    "material_overview",
+    "planned_orders"
+}
+
+
 def validate_table_name(table_name):
 
-    allowed_tables = {
-        "material_overview",
-        "planned_orders"
-    }
+    if table_name not in ALLOWED_TABLES:
 
-    if table_name not in allowed_tables:
         raise ValueError(
             f"Invalid database table: {table_name}"
         )
@@ -170,60 +190,59 @@ def get_table_columns(table_name):
 
 def get_database_size():
 
-    if not os.path.exists(DB_FILE):
-        return 0.0
+    query = text("""
+        SELECT
+            pg_database_size(current_database())
+    """)
 
-    size_bytes = os.path.getsize(DB_FILE)
+    with engine.connect() as conn:
 
-    # Include SQLite WAL file if present.
-    wal_file = DB_FILE + "-wal"
+        size_bytes = conn.execute(query).scalar()
 
-    if os.path.exists(wal_file):
-        size_bytes += os.path.getsize(wal_file)
-
-    return size_bytes / (1024 * 1024)
+    return float(size_bytes or 0) / (1024 * 1024)
 
 
 # ==========================================================
-# 6. DATABASE REFRESH HISTORY
+# 6. INITIALIZE DATABASE
 # ==========================================================
 
 def initialize_database():
 
     with engine.begin() as conn:
 
-        conn.exec_driver_sql(
-            """
+        conn.execute(text("""
             CREATE TABLE IF NOT EXISTS refresh_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id BIGSERIAL PRIMARY KEY,
                 table_name TEXT,
-                refresh_time TEXT,
-                total_records INTEGER,
+                refresh_time TIMESTAMPTZ,
+                total_records BIGINT,
                 pages_fetched INTEGER,
-                extraction_complete INTEGER
+                extraction_complete BOOLEAN
             )
-            """
-        )
+        """))
 
 
 initialize_database()
 
 
+# ==========================================================
+# 7. REFRESH HISTORY
+# ==========================================================
+
 def get_last_refresh(table_name):
 
     validate_table_name(table_name)
 
-    query = text(
-        """
+    query = text("""
         SELECT
             refresh_time,
             total_records
         FROM refresh_history
         WHERE table_name = :table_name
+          AND extraction_complete = TRUE
         ORDER BY id DESC
         LIMIT 1
-        """
-    )
+    """)
 
     with engine.connect() as conn:
 
@@ -236,7 +255,7 @@ def get_last_refresh(table_name):
 
 
 # ==========================================================
-# 7. SQL FILTERING
+# 8. SQL FILTERING
 # ==========================================================
 
 def build_sql_filter(
@@ -250,19 +269,16 @@ def build_sql_filter(
     columns = get_table_columns(table_name)
 
     conditions = []
-
     params = {}
 
     # ------------------------------------------------------
-    # GLOBAL SEARCH ACROSS ALL COLUMNS
+    # GLOBAL SEARCH
     # ------------------------------------------------------
 
     if search_term and search_term.strip():
 
         search_conditions = []
 
-        # Escape SQL LIKE wildcard characters so
-        # user input is treated as literal text.
         escaped_search = (
             search_term.strip()
             .replace("\\", "\\\\")
@@ -276,8 +292,7 @@ def build_sql_filter(
 
             search_conditions.append(
                 f"CAST({quoted_col} AS TEXT) "
-                "LIKE :search COLLATE NOCASE "
-                "ESCAPE '\\'"
+                "ILIKE :search ESCAPE '\\'"
             )
 
         if search_conditions:
@@ -291,7 +306,7 @@ def build_sql_filter(
             )
 
     # ------------------------------------------------------
-    # MRP RECOMMENDATION FILTER
+    # RECOMMENDATION FILTER
     # ------------------------------------------------------
 
     if recommendation != "All":
@@ -328,7 +343,7 @@ def build_sql_filter(
 
 
 # ==========================================================
-# 8. COUNT DATABASE RECORDS
+# 9. COUNT DATABASE RECORDS
 # ==========================================================
 
 def count_database_records(
@@ -348,13 +363,11 @@ def count_database_records(
         recommendation
     )
 
-    query = text(
-        f"""
+    query = text(f"""
         SELECT COUNT(*)
         FROM {quote_identifier(table_name)}
         {where_clause}
-        """
-    )
+    """)
 
     with engine.connect() as conn:
 
@@ -367,7 +380,7 @@ def count_database_records(
 
 
 # ==========================================================
-# 9. SQL PAGINATION
+# 10. SQL PAGINATION
 # ==========================================================
 
 def load_database_page(
@@ -385,7 +398,10 @@ def load_database_page(
 
     page_number = max(1, int(page_number))
 
-    page_size = max(1, min(int(page_size), 5000))
+    page_size = max(
+        1,
+        min(int(page_size), 5000)
+    )
 
     offset = (page_number - 1) * page_size
 
@@ -398,16 +414,14 @@ def load_database_page(
     params["limit"] = page_size
     params["offset"] = offset
 
-    query = text(
-        f"""
+    query = text(f"""
         SELECT *
         FROM {quote_identifier(table_name)}
         {where_clause}
-        ORDER BY rowid
+        ORDER BY _scef_row_id
         LIMIT :limit
         OFFSET :offset
-        """
-    )
+    """)
 
     with engine.connect() as conn:
 
@@ -421,7 +435,7 @@ def load_database_page(
 
 
 # ==========================================================
-# 10. MRP RECOMMENDATION OPTIONS
+# 11. RECOMMENDATION OPTIONS
 # ==========================================================
 
 def get_recommendation_options(table_name):
@@ -444,15 +458,13 @@ def get_recommendation_options(table_name):
 
     rec_col = quote_identifier(rec_cols[0])
 
-    query = text(
-        f"""
+    query = text(f"""
         SELECT DISTINCT
             CAST({rec_col} AS TEXT) AS recommendation
         FROM {quote_identifier(table_name)}
         WHERE {rec_col} IS NOT NULL
         ORDER BY recommendation
-        """
-    )
+    """)
 
     with engine.connect() as conn:
 
@@ -468,7 +480,7 @@ def get_recommendation_options(table_name):
 
 
 # ==========================================================
-# 11. API AUTHENTICATION
+# 12. API AUTHENTICATION
 # ==========================================================
 
 def build_headers(token, origin):
@@ -496,7 +508,7 @@ def build_headers(token, origin):
 
 
 # ==========================================================
-# 12. API RESPONSE PARSER
+# 13. API RESPONSE PARSER
 # ==========================================================
 
 def extract_api_items(data):
@@ -536,7 +548,7 @@ def extract_api_items(data):
 
 
 # ==========================================================
-# 13. CONVERT API RECORDS FOR SQLITE
+# 14. NORMALIZE API RECORDS
 # ==========================================================
 
 def normalize_api_batch(items):
@@ -554,14 +566,30 @@ def normalize_api_batch(items):
             else value
         )
 
+    # Store extracted values as text to avoid
+    # type conflicts between API pages.
+    #
+    # This also preserves leading zeros in
+    # material numbers and other identifiers.
+
+    for col in df.columns:
+
+        df[col] = df[col].map(
+            lambda value: (
+                None
+                if value is None
+                else str(value)
+            )
+        )
+
     return df
 
 
 # ==========================================================
-# 14. BATCH API EXTRACTION TO SQLITE
+# 15. API EXTRACTION TO POSTGRESQL
 # ==========================================================
 
-def fetch_and_save_to_sqlite(
+def fetch_and_save_to_postgresql(
     url,
     headers,
     country,
@@ -574,27 +602,21 @@ def fetch_and_save_to_sqlite(
 
     validate_table_name(table_name)
 
-    # Use a staging table to protect existing data.
-    # Each refresh gets its own temporary table name.
-    import uuid
-
     staging_table = (
         f"_staging_{table_name}_"
         f"{uuid.uuid4().hex[:12]}"
     )
 
     offset = 0
-
     pages = 0
-
     total_records = 0
 
-    first_batch = True
-
     extraction_complete = False
+    staging_created = False
+
+    all_columns = []
 
     progress = st.progress(0)
-
     status = st.empty()
 
     try:
@@ -652,45 +674,100 @@ def fetch_and_save_to_sqlite(
                         "API returned invalid records."
                     )
 
-                # ------------------------------------------
-                # CONVERT ONLY CURRENT API PAGE
-                # ------------------------------------------
-
                 batch_df = normalize_api_batch(items)
 
                 # ------------------------------------------
-                # WRITE CURRENT PAGE DIRECTLY TO SQLITE
+                # CREATE STAGING TABLE
                 # ------------------------------------------
+
+                if not staging_created:
+
+                    all_columns = list(batch_df.columns)
+
+                    if not all_columns:
+                        raise ValueError(
+                            "API returned records without columns."
+                        )
+
+                    if "_scef_row_id" in all_columns:
+                        raise ValueError(
+                            "Reserved column name conflict: "
+                            "_scef_row_id"
+                        )
+
+                    column_definitions = ", ".join(
+                        f"{quote_identifier(col)} TEXT"
+                        for col in all_columns
+                    )
+
+                    with engine.begin() as conn:
+
+                        conn.execute(text(f"""
+                            CREATE TABLE
+                            {quote_identifier(staging_table)}
+                            (
+                                _scef_row_id BIGINT
+                                GENERATED ALWAYS AS IDENTITY
+                                PRIMARY KEY,
+                                {column_definitions}
+                            )
+                        """))
+
+                    staging_created = True
+
+                # ------------------------------------------
+                # SUPPORT NEW COLUMNS IN LATER PAGES
+                # ------------------------------------------
+
+                new_columns = [
+                    col
+                    for col in batch_df.columns
+                    if col not in all_columns
+                ]
+
+                if new_columns:
+
+                    with engine.begin() as conn:
+
+                        for col in new_columns:
+
+                            conn.execute(text(f"""
+                                ALTER TABLE
+                                {quote_identifier(staging_table)}
+                                ADD COLUMN
+                                {quote_identifier(col)} TEXT
+                            """))
+
+                    all_columns.extend(new_columns)
+
+                # ------------------------------------------
+                # WRITE BATCH TO POSTGRESQL
+                # ------------------------------------------
+
+                batch_df = batch_df.reindex(
+                    columns=all_columns
+                )
 
                 with engine.begin() as conn:
 
                     batch_df.to_sql(
                         staging_table,
                         conn,
-                        if_exists=(
-                            "replace"
-                            if first_batch
-                            else "append"
-                        ),
+                        if_exists="append",
                         index=False,
-                        chunksize=DB_BATCH_SIZE
+                        chunksize=DB_BATCH_SIZE,
+                        method="multi"
                     )
-
-                first_batch = False
 
                 batch_count = len(batch_df)
 
                 total_records += batch_count
-
                 pages += 1
-
-                # Release the current batch.
-                del batch_df
 
                 status.text(
                     f"Page {pages:,} | "
                     f"Saved {total_records:,} records "
-                    "to temporary SQLite storage"
+                    "to PostgreSQL staging storage"
                 )
 
                 if page_limit > 0:
@@ -716,6 +793,7 @@ def fetch_and_save_to_sqlite(
 
                 offset += len(items)
 
+                del batch_df
                 del items
                 del data
                 del response
@@ -724,7 +802,7 @@ def fetch_and_save_to_sqlite(
                     time.sleep(delay)
 
         # --------------------------------------------------
-        # PROTECT EXISTING DATABASE
+        # VALIDATE EXTRACTION
         # --------------------------------------------------
 
         if total_records == 0:
@@ -743,30 +821,42 @@ def fetch_and_save_to_sqlite(
             )
 
         # --------------------------------------------------
-        # REPLACE OLD TABLE ONLY AFTER SUCCESS
+        # ATOMIC TABLE REPLACEMENT
         # --------------------------------------------------
+
+        # Readers continue using the existing table until
+        # the replacement transaction commits.
+        #
+        # PostgreSQL transactional DDL protects the
+        # previous dataset if replacement fails.
 
         with engine.begin() as conn:
 
-            conn.exec_driver_sql(
-                f"""
-                DROP TABLE IF EXISTS
-                {quote_identifier(table_name)}
-                """
+            # Serialize refreshes for the same dataset.
+
+            conn.execute(
+                text("""
+                    SELECT pg_advisory_xact_lock(
+                        hashtext(:table_name)
+                    )
+                """),
+                {"table_name": table_name}
             )
 
-            conn.exec_driver_sql(
-                f"""
+            conn.execute(text(f"""
+                DROP TABLE IF EXISTS
+                {quote_identifier(table_name)}
+            """))
+
+            conn.execute(text(f"""
                 ALTER TABLE
                 {quote_identifier(staging_table)}
                 RENAME TO
                 {quote_identifier(table_name)}
-                """
-            )
+            """))
 
             conn.execute(
-                text(
-                    """
+                text("""
                     INSERT INTO refresh_history (
                         table_name,
                         refresh_time,
@@ -781,16 +871,15 @@ def fetch_and_save_to_sqlite(
                         :pages_fetched,
                         :extraction_complete
                     )
-                    """
-                ),
+                """),
                 {
                     "table_name": table_name,
                     "refresh_time": datetime.now(
                         timezone.utc
-                    ).isoformat(),
+                    ),
                     "total_records": total_records,
                     "pages_fetched": pages,
-                    "extraction_complete": 1
+                    "extraction_complete": True
                 }
             )
 
@@ -805,21 +894,22 @@ def fetch_and_save_to_sqlite(
 
     except Exception:
 
-        # Remove temporary table if extraction fails.
-        with engine.begin() as conn:
+        # Remove temporary table after extraction failure.
 
-            conn.exec_driver_sql(
-                f"""
-                DROP TABLE IF EXISTS
-                {quote_identifier(staging_table)}
-                """
-            )
+        if staging_created:
+
+            with engine.begin() as conn:
+
+                conn.execute(text(f"""
+                    DROP TABLE IF EXISTS
+                    {quote_identifier(staging_table)}
+                """))
 
         raise
 
 
 # ==========================================================
-# 15. CSV EXPORT IN BATCHES
+# 16. CSV EXPORT
 # ==========================================================
 
 def export_database_to_csv(
@@ -839,9 +929,6 @@ def export_database_to_csv(
         recommendation
     )
 
-    # Use a temporary file instead of BytesIO.
-    # This avoids storing the entire CSV in RAM.
-
     temp_file = tempfile.NamedTemporaryFile(
         mode="w",
         encoding="utf-8-sig",
@@ -854,14 +941,12 @@ def export_database_to_csv(
 
     try:
 
-        query = text(
-            f"""
+        query = text(f"""
             SELECT *
             FROM {quote_identifier(table_name)}
             {where_clause}
-            ORDER BY rowid
-            """
-        )
+            ORDER BY _scef_row_id
+        """)
 
         with engine.connect() as conn:
 
@@ -874,9 +959,7 @@ def export_database_to_csv(
 
             writer = csv.writer(temp_file)
 
-            writer.writerow(
-                result.keys()
-            )
+            writer.writerow(result.keys())
 
             while True:
 
@@ -904,7 +987,7 @@ def export_database_to_csv(
 
 
 # ==========================================================
-# 16. STREAMLIT NAVIGATION
+# 17. STREAMLIT NAVIGATION
 # ==========================================================
 
 active_tab = st.segmented_control(
@@ -925,10 +1008,8 @@ st.title(cfg["title"])
 
 
 # ==========================================================
-# 17. INTERNAL API PARAMETERS
+# 18. INTERNAL API PARAMETERS
 # ==========================================================
-
-# Hidden from the sidebar.
 
 api_url = cfg["endpoint"]
 
@@ -940,7 +1021,7 @@ table_name = cfg["table"]
 
 
 # ==========================================================
-# 18. SIDEBAR
+# 19. SIDEBAR
 # ==========================================================
 
 with st.sidebar:
@@ -963,7 +1044,6 @@ with st.sidebar:
         key=f"filter_{active_tab}"
     )
 
-    # Limit API batch size to reduce memory pressure.
     batch_size = st.number_input(
         "Rows per API Call",
         min_value=100,
@@ -1008,17 +1088,23 @@ with st.sidebar:
     )
 
     st.caption(
-        f"Database: {DB_FILE}"
+        "Database: Shared PostgreSQL"
+    )
+
+    st.caption(
+        "Material Overview and MRP Review "
+        "are accessible by other authorized "
+        "Streamlit applications."
     )
 
     st.caption(
         "Saved records are available without "
-        "a Bearer Token."
+        "a SCEF Bearer Token."
     )
 
 
 # ==========================================================
-# 19. REFRESH DATABASE
+# 20. REFRESH DATABASE
 # ==========================================================
 
 if refresh_data:
@@ -1050,7 +1136,7 @@ if refresh_data:
                 "Extracting and saving SCEF records..."
             ):
 
-                total_saved = fetch_and_save_to_sqlite(
+                total_saved = fetch_and_save_to_postgresql(
                     url=api_url,
                     headers=headers,
                     country=country,
@@ -1063,7 +1149,7 @@ if refresh_data:
 
             st.success(
                 f"{total_saved:,} records successfully "
-                "saved to SQLite."
+                "saved to shared PostgreSQL."
             )
 
         except requests.exceptions.HTTPError as e:
@@ -1100,7 +1186,7 @@ if refresh_data:
 
 
 # ==========================================================
-# 20. DATABASE RECORD COUNT
+# 21. DATABASE RECORD COUNT
 # ==========================================================
 
 if table_exists(table_name):
@@ -1111,7 +1197,7 @@ if table_exists(table_name):
 
     st.success(
         f"{total_records:,} records available "
-        "in the SQLite database."
+        "in the shared PostgreSQL database."
     )
 
     last_refresh = get_last_refresh(
@@ -1126,7 +1212,7 @@ if table_exists(table_name):
         )
 
     # ======================================================
-    # 21. SEARCH AND FILTER
+    # 22. SEARCH AND FILTER
     # ======================================================
 
     st.subheader("Search Database")
@@ -1161,7 +1247,7 @@ if table_exists(table_name):
             )
 
     # ======================================================
-    # 22. FILTERED RECORD COUNT
+    # 23. FILTERED RECORD COUNT
     # ======================================================
 
     filtered_count = count_database_records(
@@ -1175,7 +1261,7 @@ if table_exists(table_name):
     )
 
     # ======================================================
-    # 23. KPI METRICS
+    # 24. KPI METRICS
     # ======================================================
 
     col1, col2, col3 = st.columns(3)
@@ -1198,25 +1284,26 @@ if table_exists(table_name):
 
         st.metric(
             "Total Columns",
-            len(columns)
+            len(columns) - (
+                1 if "_scef_row_id" in columns else 0
+            )
         )
 
     st.divider()
 
     # ======================================================
-    # 24. SQL PAGINATION
+    # 25. SQL PAGINATION
     # ======================================================
 
     st.subheader("Database Records")
 
     total_pages = max(
         1,
-        (filtered_count + PAGE_SIZE - 1) // PAGE_SIZE
+        math.ceil(filtered_count / PAGE_SIZE)
     )
 
     page_key = f"page_{active_tab}"
 
-    # Reset pagination when filters change.
     filter_key = f"last_filter_{active_tab}"
 
     current_filter = (
@@ -1234,7 +1321,6 @@ if table_exists(table_name):
 
         st.session_state[page_key] = 1
 
-    # Clamp page number if result count decreases.
     if st.session_state[page_key] > total_pages:
 
         st.session_state[page_key] = total_pages
@@ -1247,13 +1333,17 @@ if table_exists(table_name):
         key=page_key
     )
 
-    # Retrieve only 1,000 records from SQLite.
     page_df = load_database_page(
         table_name=table_name,
         page_number=page_number,
         page_size=PAGE_SIZE,
         search_term=search_term,
         recommendation=recommendation
+    )
+
+    page_df = page_df.drop(
+        columns=["_scef_row_id"],
+        errors="ignore"
     )
 
     st.caption(
@@ -1269,7 +1359,7 @@ if table_exists(table_name):
     )
 
     # ======================================================
-    # 25. CSV EXPORT
+    # 26. CSV EXPORT
     # ======================================================
 
     st.divider()
@@ -1300,7 +1390,6 @@ if table_exists(table_name):
                     recommendation=recommendation
                 )
 
-            # Remove previous temporary export.
             old_path = st.session_state.get(export_key)
 
             if (
@@ -1308,6 +1397,7 @@ if table_exists(table_name):
                 and old_path != csv_path
                 and os.path.exists(old_path)
             ):
+
                 os.remove(old_path)
 
             st.session_state[export_key] = csv_path
@@ -1344,26 +1434,14 @@ if table_exists(table_name):
         )
     ):
 
-        # Streamlit's download button accepts file data.
-        # Reading a very large CSV into bytes would increase
-        # memory usage, so offer the prepared file through
-        # a file-backed download where supported.
+        csv_size = os.path.getsize(csv_path)
 
         st.caption(
             f"Prepared CSV size: "
-            f"{os.path.getsize(csv_path) / (1024 * 1024):.2f} MB"
+            f"{csv_size / (1024 * 1024):.2f} MB"
         )
 
-        st.info(
-            "The CSV has been generated on the server. "
-            "For very large exports, use a server-side "
-            "download endpoint or retrieve the file "
-            "from the server's temporary directory."
-        )
-
-        # Limit in-app downloads to 20 MB to avoid
-        # Streamlit download memory pressure.
-        if os.path.getsize(csv_path) <= 20 * 1024 * 1024:
+        if csv_size <= 20 * 1024 * 1024:
 
             with open(csv_path, "rb") as csv_file:
 
@@ -1379,9 +1457,9 @@ if table_exists(table_name):
         else:
 
             st.warning(
-                "The CSV exceeds the 20 MB in-app "
-                "download threshold. It remains saved "
-                "on the server for retrieval."
+                "CSV exceeds the 20 MB download threshold. "
+                "Use a dedicated authenticated download "
+                "service for large exports."
             )
 
 else:
@@ -1394,5 +1472,5 @@ else:
         "Enter your Bearer Token in the sidebar "
         "and refresh the dataset. "
         "After extraction, saved records will be "
-        "available without a Bearer Token."
+        "available to authorized applications."
     )
