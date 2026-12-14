@@ -9,3 +9,4 @@ openpyxl
 Python-IO
 os-sys
 sqlalchemy
+psycopg2-binary
