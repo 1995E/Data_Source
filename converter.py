@@ -84,7 +84,7 @@ PRICE_EXPORT_URL = st.secrets.get(
     "PRICE_EXPORT_URL",
     (
         API_BASE
-        + "/api/v1/material/availability-on-stock/export"
+        + "/api/v1/material/availability-on-stock/export?country=Angola"
     )
 )
 
