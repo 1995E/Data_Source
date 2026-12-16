@@ -1,10 +1,14 @@
 import os
+import io
 import csv
 import json
 import time
-import tempfile
 import uuid
 import math
+import tempfile
+import hashlib
+import logging
+
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -12,6 +16,8 @@ import requests
 import streamlit as st
 
 from sqlalchemy import create_engine, text, inspect
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 
 # ==========================================================
@@ -24,12 +30,14 @@ st.set_page_config(
     layout="wide"
 )
 
+st.title("📊 SCEF Data Extractor")
+
 
 # ==========================================================
 # 2. DATABASE CONFIGURATION
 # ==========================================================
 
-# Required Streamlit Secrets:
+# Streamlit Secrets:
 #
 # DATABASE_URL = "postgresql+psycopg2://..."
 #
@@ -40,8 +48,16 @@ st.set_page_config(
 DATABASE_URL = st.secrets["DATABASE_URL"]
 
 PAGE_SIZE = 1000
-DB_BATCH_SIZE = 1000
 CSV_BATCH_SIZE = 5000
+
+API_CONNECT_TIMEOUT = 20
+API_READ_TIMEOUT = 180
+
+MAX_API_RETRIES = 3
+MIN_API_BATCH_SIZE = 100
+
+MAX_TRACKING_WO_BATCH_SIZE = 10000
+MAX_STANDARD_BATCH_SIZE = 5000
 
 
 @st.cache_resource
@@ -78,10 +94,6 @@ COUNTRY = "Angola"
 
 CONFIG = {
 
-    # ------------------------------------------------------
-    # TRACKING WO
-    # ------------------------------------------------------
-
     "Tracking WO": {
 
         "title": "SCEF Tracking Work Orders",
@@ -99,12 +111,12 @@ CONFIG = {
             "SCEF_TRACKING_WO_BEARER_TOKEN"
         ),
 
+        "default_batch_size": 2000,
+
+        "max_batch_size": MAX_TRACKING_WO_BATCH_SIZE,
+
         "default_filter": None
     },
-
-    # ------------------------------------------------------
-    # MATERIAL OVERVIEW
-    # ------------------------------------------------------
 
     "Material Overview": {
 
@@ -123,6 +135,10 @@ CONFIG = {
             "SCEF_MATERIAL_BEARER_TOKEN"
         ),
 
+        "default_batch_size": 1000,
+
+        "max_batch_size": MAX_STANDARD_BATCH_SIZE,
+
         "default_filter": {
             "name": "Availability status",
             "selected": [
@@ -133,10 +149,6 @@ CONFIG = {
             "currentlyShown": 100
         }
     },
-
-    # ------------------------------------------------------
-    # MRP REVIEW
-    # ------------------------------------------------------
 
     "MRP Review": {
 
@@ -155,6 +167,10 @@ CONFIG = {
             "SCEF_MRP_BEARER_TOKEN"
         ),
 
+        "default_batch_size": 1000,
+
+        "max_batch_size": MAX_STANDARD_BATCH_SIZE,
+
         "default_filter": {
             "name": "Planned Order Status",
             "selected": ["Opened"],
@@ -165,17 +181,14 @@ CONFIG = {
 
 
 # ==========================================================
-# 4. API TOKEN CONFIGURATION
+# 4. TOKEN CONFIGURATION
 # ==========================================================
 
 def get_api_token(config):
 
     secret_name = config["token_secret"]
 
-    token = st.secrets.get(
-        secret_name,
-        ""
-    )
+    token = st.secrets.get(secret_name, "")
 
     if not token:
         return ""
@@ -189,7 +202,7 @@ def get_api_token(config):
 
 
 # ==========================================================
-# 5. DATABASE UTILITY FUNCTIONS
+# 5. DATABASE UTILITIES
 # ==========================================================
 
 ALLOWED_TABLES = {
@@ -202,7 +215,6 @@ ALLOWED_TABLES = {
 def validate_table_name(table_name):
 
     if table_name not in ALLOWED_TABLES:
-
         raise ValueError(
             f"Invalid database table: {table_name}"
         )
@@ -219,9 +231,7 @@ def table_exists(table_name):
 
     validate_table_name(table_name)
 
-    return inspect(engine).has_table(
-        table_name
-    )
+    return inspect(engine).has_table(table_name)
 
 
 def get_table_columns(table_name):
@@ -231,32 +241,22 @@ def get_table_columns(table_name):
     if not table_exists(table_name):
         return []
 
-    columns = inspect(engine).get_columns(
-        table_name
-    )
-
     return [
         col["name"]
-        for col in columns
+        for col in inspect(engine).get_columns(table_name)
     ]
 
 
 def get_database_size():
 
     query = text("""
-        SELECT
-            pg_database_size(current_database())
+        SELECT pg_database_size(current_database())
     """)
 
     with engine.connect() as conn:
+        size_bytes = conn.execute(query).scalar()
 
-        size_bytes = conn.execute(
-            query
-        ).scalar()
-
-    return float(
-        size_bytes or 0
-    ) / (1024 * 1024)
+    return float(size_bytes or 0) / (1024 * 1024)
 
 
 # ==========================================================
@@ -303,14 +303,10 @@ def get_last_refresh(table_name):
 
     with engine.connect() as conn:
 
-        result = conn.execute(
+        return conn.execute(
             query,
-            {
-                "table_name": table_name
-            }
+            {"table_name": table_name}
         ).fetchone()
-
-    return result
 
 
 # ==========================================================
@@ -325,20 +321,12 @@ def build_sql_filter(
 
     validate_table_name(table_name)
 
-    columns = get_table_columns(
-        table_name
-    )
+    columns = get_table_columns(table_name)
 
     conditions = []
     params = {}
 
-    # ------------------------------------------------------
-    # GLOBAL SEARCH
-    # ------------------------------------------------------
-
     if search_term and search_term.strip():
-
-        search_conditions = []
 
         escaped_search = (
             search_term.strip()
@@ -346,6 +334,8 @@ def build_sql_filter(
             .replace("%", "\\%")
             .replace("_", "\\_")
         )
+
+        search_conditions = []
 
         for col in columns:
 
@@ -365,13 +355,7 @@ def build_sql_filter(
                 "(" + " OR ".join(search_conditions) + ")"
             )
 
-            params["search"] = (
-                f"%{escaped_search}%"
-            )
-
-    # ------------------------------------------------------
-    # RECOMMENDATION FILTER
-    # ------------------------------------------------------
+            params["search"] = f"%{escaped_search}%"
 
     if recommendation != "All":
 
@@ -383,9 +367,7 @@ def build_sql_filter(
 
         if rec_cols:
 
-            rec_col = quote_identifier(
-                rec_cols[0]
-            )
+            rec_col = quote_identifier(rec_cols[0])
 
             conditions.append(
                 f"CAST({rec_col} AS TEXT) = :recommendation"
@@ -393,23 +375,16 @@ def build_sql_filter(
 
             params["recommendation"] = recommendation
 
-    # ------------------------------------------------------
-    # BUILD WHERE CLAUSE
-    # ------------------------------------------------------
-
     where_clause = ""
 
     if conditions:
-
-        where_clause = (
-            " WHERE " + " AND ".join(conditions)
-        )
+        where_clause = " WHERE " + " AND ".join(conditions)
 
     return where_clause, params
 
 
 # ==========================================================
-# 9. COUNT DATABASE RECORDS
+# 9. DATABASE RECORD COUNT
 # ==========================================================
 
 def count_database_records(
@@ -436,11 +411,7 @@ def count_database_records(
     """)
 
     with engine.connect() as conn:
-
-        result = conn.execute(
-            query,
-            params
-        ).scalar()
+        result = conn.execute(query, params).scalar()
 
     return int(result or 0)
 
@@ -462,19 +433,10 @@ def load_database_page(
     if not table_exists(table_name):
         return pd.DataFrame()
 
-    page_number = max(
-        1,
-        int(page_number)
-    )
+    page_number = max(1, int(page_number))
+    page_size = max(1, min(int(page_size), 5000))
 
-    page_size = max(
-        1,
-        min(int(page_size), 5000)
-    )
-
-    offset = (
-        page_number - 1
-    ) * page_size
+    offset = (page_number - 1) * page_size
 
     where_clause, params = build_sql_filter(
         table_name,
@@ -496,13 +458,11 @@ def load_database_page(
 
     with engine.connect() as conn:
 
-        df = pd.read_sql_query(
+        return pd.read_sql_query(
             query,
             conn,
             params=params
         )
-
-    return df
 
 
 # ==========================================================
@@ -516,9 +476,7 @@ def get_recommendation_options(table_name):
     if not table_exists(table_name):
         return ["All"]
 
-    columns = get_table_columns(
-        table_name
-    )
+    columns = get_table_columns(table_name)
 
     rec_cols = [
         col
@@ -529,9 +487,7 @@ def get_recommendation_options(table_name):
     if not rec_cols:
         return ["All"]
 
-    rec_col = quote_identifier(
-        rec_cols[0]
-    )
+    rec_col = quote_identifier(rec_cols[0])
 
     query = text(f"""
         SELECT DISTINCT
@@ -542,10 +498,7 @@ def get_recommendation_options(table_name):
     """)
 
     with engine.connect() as conn:
-
-        rows = conn.execute(
-            query
-        ).fetchall()
+        rows = conn.execute(query).fetchall()
 
     options = [
         row[0]
@@ -557,7 +510,7 @@ def get_recommendation_options(table_name):
 
 
 # ==========================================================
-# 12. API AUTHENTICATION
+# 12. API SESSION AND AUTHENTICATION
 # ==========================================================
 
 def build_headers(token, origin):
@@ -565,29 +518,46 @@ def build_headers(token, origin):
     origin = origin.strip().rstrip("/")
 
     return {
-
-        "Authorization": (
-            f"Bearer {token.strip()}"
-        ),
-
-        "Accept": (
-            "application/json, text/plain, */*"
-        ),
-
+        "Authorization": f"Bearer {token.strip()}",
+        "Accept": "application/json, text/plain, */*",
         "Content-Type": "application/json",
-
         "Origin": origin,
-
         "Referer": f"{origin}/",
-
         "User-Agent": (
-            "Mozilla/5.0 "
-            "(Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 "
-            "(KHTML, like Gecko) "
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/131.0.0.0 Safari/537.36"
         )
     }
+
+
+def create_api_session():
+
+    session = requests.Session()
+
+    # Retry only safe connection failures automatically.
+    # Application-level retries handle POST timeouts
+    # and server errors with reduced batch sizes.
+
+    retry_strategy = Retry(
+        total=2,
+        connect=2,
+        read=0,
+        status=0,
+        backoff_factor=1,
+        allowed_methods=frozenset(["GET"])
+    )
+
+    adapter = HTTPAdapter(
+        max_retries=retry_strategy,
+        pool_connections=5,
+        pool_maxsize=5
+    )
+
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+
+    return session
 
 
 # ==========================================================
@@ -626,9 +596,7 @@ def extract_api_items(data):
                     "data"
                 ]:
 
-                    nested = value.get(
-                        nested_key
-                    )
+                    nested = value.get(nested_key)
 
                     if isinstance(nested, list):
                         return nested
@@ -636,6 +604,49 @@ def extract_api_items(data):
     raise ValueError(
         "Unexpected API response format."
     )
+
+
+def extract_api_total(data):
+
+    """
+    Read total records when provided by the API.
+    """
+
+    if not isinstance(data, dict):
+        return None
+
+    containers = [data]
+
+    for key in ["data", "result", "pagination", "page"]:
+
+        value = data.get(key)
+
+        if isinstance(value, dict):
+            containers.append(value)
+
+    for container in containers:
+
+        for key in [
+            "totalElements",
+            "totalRecords",
+            "totalCount",
+            "totalItems",
+            "total",
+            "countTotal"
+        ]:
+
+            value = container.get(key)
+
+            if isinstance(value, bool):
+                continue
+
+            if isinstance(value, (int, float)):
+                return int(value)
+
+            if isinstance(value, str) and value.isdigit():
+                return int(value)
+
+    return None
 
 
 # ==========================================================
@@ -652,18 +663,18 @@ def normalize_api_batch(items):
     for col in df.columns:
 
         df[col] = df[col].map(
-            lambda value: json.dumps(value)
-            if isinstance(value, (dict, list))
-            else value
-        )
-
-    for col in df.columns:
-
-        df[col] = df[col].map(
             lambda value: (
-                None
-                if value is None
-                else str(value)
+                json.dumps(
+                    value,
+                    ensure_ascii=False,
+                    default=str
+                )
+                if isinstance(value, (dict, list))
+                else (
+                    None
+                    if value is None
+                    else str(value)
+                )
             )
         )
 
@@ -671,7 +682,243 @@ def normalize_api_batch(items):
 
 
 # ==========================================================
-# 15. API EXTRACTION TO POSTGRESQL
+# 15. FAST POSTGRESQL COPY
+# ==========================================================
+
+def copy_dataframe_to_postgresql(
+    df,
+    table_name
+):
+
+    """
+    Insert a DataFrame using PostgreSQL COPY.
+
+    This avoids the overhead of generating thousands
+    of individual INSERT statements.
+
+    Compatible with psycopg2.
+    """
+
+    if df.empty:
+        return
+
+    columns = list(df.columns)
+
+    quoted_columns = ", ".join(
+        quote_identifier(col)
+        for col in columns
+    )
+
+    buffer = io.StringIO()
+
+    writer = csv.writer(
+        buffer,
+        quoting=csv.QUOTE_MINIMAL,
+        lineterminator="\n"
+    )
+
+    for row in df.itertuples(index=False, name=None):
+
+        writer.writerow([
+            "\\N" if value is None else value
+            for value in row
+        ])
+
+    buffer.seek(0)
+
+    raw_connection = engine.raw_connection()
+
+    try:
+
+        cursor = raw_connection.cursor()
+
+        try:
+
+            copy_sql = f"""
+                COPY {quote_identifier(table_name)}
+                ({quoted_columns})
+                FROM STDIN
+                WITH (
+                    FORMAT CSV,
+                    NULL '\\N'
+                )
+            """
+
+            cursor.copy_expert(
+                copy_sql,
+                buffer
+            )
+
+            raw_connection.commit()
+
+        except Exception:
+
+            raw_connection.rollback()
+            raise
+
+        finally:
+            cursor.close()
+
+    finally:
+        raw_connection.close()
+        buffer.close()
+
+
+# ==========================================================
+# 16. API REQUEST WITH ADAPTIVE BATCH SIZE
+# ==========================================================
+
+def fetch_api_page(
+    session,
+    url,
+    headers,
+    country,
+    filters,
+    offset,
+    requested_count,
+    min_batch_size,
+    status_placeholder
+):
+
+    """
+    Attempt the configured batch size.
+
+    If the API times out or returns a transient
+    server error, reduce the batch size and retry.
+
+    Returns:
+        items
+        actual_request_size
+        api_total
+    """
+
+    current_count = int(requested_count)
+
+    min_batch_size = min(
+        current_count,
+        int(min_batch_size)
+    )
+
+    retry_number = 0
+
+    while True:
+
+        payload = {
+            "apiName": None,
+            "count": current_count,
+            "country": country,
+            "currentFilters": filters,
+            "offset": offset,
+            "sortColumn": None,
+            "sortDirection": None,
+            "viewName": None
+        }
+
+        try:
+
+            response = session.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=(
+                    API_CONNECT_TIMEOUT,
+                    API_READ_TIMEOUT
+                )
+            )
+
+            response.raise_for_status()
+
+            data = response.json()
+
+            items = extract_api_items(data)
+
+            api_total = extract_api_total(data)
+
+            if not isinstance(items, list):
+                raise ValueError(
+                    "Invalid API records."
+                )
+
+            return (
+                items,
+                current_count,
+                api_total
+            )
+
+        except requests.exceptions.HTTPError as error:
+
+            status_code = (
+                error.response.status_code
+                if error.response is not None
+                else None
+            )
+
+            # Authentication errors must not be retried
+            # using smaller batch sizes.
+
+            if status_code in (401, 403):
+                raise
+
+            # Reduce batch size for server overload
+            # or request-size rejection.
+
+            retryable = (
+                status_code in (
+                    408,
+                    413,
+                    429,
+                    500,
+                    502,
+                    503,
+                    504
+                )
+            )
+
+            if not retryable:
+                raise
+
+            last_error = error
+
+        except (
+            requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError
+        ) as error:
+
+            last_error = error
+
+        retry_number += 1
+
+        if retry_number > MAX_API_RETRIES:
+
+            raise RuntimeError(
+                "API request failed after "
+                f"{MAX_API_RETRIES} retries. "
+                f"Offset: {offset}. "
+                f"Last error: {type(last_error).__name__}"
+            ) from last_error
+
+        if current_count > min_batch_size:
+
+            current_count = max(
+                min_batch_size,
+                current_count // 2
+            )
+
+        status_placeholder.warning(
+            "API request was slow or failed. "
+            f"Retrying offset {offset:,} "
+            f"with {current_count:,} records "
+            f"per request. "
+            f"Attempt {retry_number}/{MAX_API_RETRIES}."
+        )
+
+        time.sleep(
+            min(2 ** retry_number, 8)
+        )
+
+
+# ==========================================================
+# 17. API EXTRACTION TO POSTGRESQL
 # ==========================================================
 
 def fetch_and_save_to_postgresql(
@@ -701,964 +948,41 @@ def fetch_and_save_to_postgresql(
 
     all_columns = []
 
+    current_batch_size = int(page_size)
+    api_total_records = None
+
     progress = st.progress(0)
+
     status = st.empty()
 
-    try:
+    metrics_placeholder = st.empty()
 
-        with requests.Session() as session:
+    start_time = time.monotonic()
 
-            while True:
+    # Prevent infinite loops when an API ignores
+    # offset and repeatedly returns the same page.
 
-                if (
-                    page_limit > 0
-                    and pages >= page_limit
-                ):
-                    break
-
-                # ------------------------------------------
-                # CONFIRMED SCEF API PAYLOAD
-                # ------------------------------------------
-
-                payload = {
-
-                    "apiName": None,
-
-                    "count": int(page_size),
-
-                    "country": country,
-
-                    "currentFilters": filters,
-
-                    "offset": offset,
-
-                    "sortColumn": None,
-
-                    "sortDirection": None,
-
-                    "viewName": None
-                }
-
-                response = session.post(
-                    url,
-                    headers=headers,
-                    json=payload,
-                    timeout=120
-                )
-
-                response.raise_for_status()
-
-                data = response.json()
-
-                items = extract_api_items(
-                    data
-                )
-
-                if not items:
-
-                    extraction_complete = True
-                    break
-
-                if not all(
-                    isinstance(item, dict)
-                    for item in items
-                ):
-
-                    raise ValueError(
-                        "API returned invalid records."
-                    )
-
-                batch_df = normalize_api_batch(
-                    items
-                )
-
-                # ------------------------------------------
-                # CREATE STAGING TABLE
-                # ------------------------------------------
-
-                if not staging_created:
-
-                    all_columns = list(
-                        batch_df.columns
-                    )
-
-                    if not all_columns:
-
-                        raise ValueError(
-                            "API returned records without columns."
-                        )
-
-                    if "_scef_row_id" in all_columns:
-
-                        raise ValueError(
-                            "Reserved column name conflict."
-                        )
-
-                    column_definitions = ", ".join(
-                        f"{quote_identifier(col)} TEXT"
-                        for col in all_columns
-                    )
-
-                    with engine.begin() as conn:
-
-                        conn.execute(text(f"""
-                            CREATE TABLE
-                            {quote_identifier(staging_table)}
-                            (
-                                _scef_row_id BIGINT
-                                GENERATED ALWAYS AS IDENTITY
-                                PRIMARY KEY,
-                                {column_definitions}
-                            )
-                        """))
-
-                    staging_created = True
-
-                # ------------------------------------------
-                # SUPPORT NEW COLUMNS
-                # ------------------------------------------
-
-                new_columns = [
-                    col
-                    for col in batch_df.columns
-                    if col not in all_columns
-                ]
-
-                if new_columns:
-
-                    with engine.begin() as conn:
-
-                        for col in new_columns:
-
-                            conn.execute(text(f"""
-                                ALTER TABLE
-                                {quote_identifier(staging_table)}
-                                ADD COLUMN
-                                {quote_identifier(col)} TEXT
-                            """))
-
-                    all_columns.extend(
-                        new_columns
-                    )
-
-                # ------------------------------------------
-                # SAVE DATA TO POSTGRESQL
-                # ------------------------------------------
-
-                batch_df = batch_df.reindex(
-                    columns=all_columns
-                )
-
-                with engine.begin() as conn:
-
-                    batch_df.to_sql(
-                        staging_table,
-                        conn,
-                        if_exists="append",
-                        index=False,
-                        chunksize=DB_BATCH_SIZE,
-                        method="multi"
-                    )
-
-                batch_count = len(
-                    batch_df
-                )
-
-                total_records += batch_count
-                pages += 1
-
-                status.text(
-                    f"Page {pages:,} | "
-                    f"Saved {total_records:,} records "
-                    "to PostgreSQL staging storage"
-                )
-
-                if page_limit > 0:
-
-                    progress_value = min(
-                        pages / page_limit,
-                        0.99
-                    )
-
-                else:
-
-                    progress_value = min(
-                        pages / (pages + 1),
-                        0.99
-                    )
-
-                progress.progress(
-                    progress_value
-                )
-
-                if len(items) < page_size:
-
-                    extraction_complete = True
-                    break
-
-                offset += len(items)
-
-                del batch_df
-                del items
-                del data
-                del response
-
-                if delay > 0:
-                    time.sleep(delay)
-
-        # --------------------------------------------------
-        # VALIDATE EXTRACTION
-        # --------------------------------------------------
-
-        if total_records == 0:
-
-            raise ValueError(
-                "API returned zero records. "
-                "Existing database preserved."
-            )
-
-        if not extraction_complete:
-
-            raise ValueError(
-                f"Extraction stopped after {pages:,} pages. "
-                "Existing database preserved. "
-                "Set Max Pages to 0 for a complete refresh."
-            )
-
-        # --------------------------------------------------
-        # ATOMIC TABLE REPLACEMENT
-        # --------------------------------------------------
-
-        with engine.begin() as conn:
-
-            conn.execute(
-                text("""
-                    SELECT pg_advisory_xact_lock(
-                        hashtext(:table_name)
-                    )
-                """),
-                {
-                    "table_name": table_name
-                }
-            )
-
-            conn.execute(text(f"""
-                DROP TABLE IF EXISTS
-                {quote_identifier(table_name)}
-            """))
-
-            conn.execute(text(f"""
-                ALTER TABLE
-                {quote_identifier(staging_table)}
-                RENAME TO
-                {quote_identifier(table_name)}
-            """))
-
-            conn.execute(
-                text("""
-                    INSERT INTO refresh_history (
-                        table_name,
-                        refresh_time,
-                        total_records,
-                        pages_fetched,
-                        extraction_complete
-                    )
-                    VALUES (
-                        :table_name,
-                        :refresh_time,
-                        :total_records,
-                        :pages_fetched,
-                        :extraction_complete
-                    )
-                """),
-                {
-
-                    "table_name": table_name,
-
-                    "refresh_time": datetime.now(
-                        timezone.utc
-                    ),
-
-                    "total_records": total_records,
-
-                    "pages_fetched": pages,
-
-                    "extraction_complete": True
-                }
-            )
-
-        progress.progress(1.0)
-
-        status.success(
-            f"Completed! {total_records:,} records "
-            "saved successfully."
-        )
-
-        return total_records
-
-    except Exception:
-
-        if staging_created:
-
-            with engine.begin() as conn:
-
-                conn.execute(text(f"""
-                    DROP TABLE IF EXISTS
-                    {quote_identifier(staging_table)}
-                """))
-
-        raise
-
-
-# ==========================================================
-# 16. CSV EXPORT
-# ==========================================================
-
-def export_database_to_csv(
-    table_name,
-    search_term="",
-    recommendation="All"
-):
-
-    validate_table_name(table_name)
-
-    if not table_exists(table_name):
-        return None
-
-    where_clause, params = build_sql_filter(
-        table_name,
-        search_term,
-        recommendation
-    )
-
-    temp_file = tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8-sig",
-        newline="",
-        suffix=".csv",
-        delete=False
-    )
-
-    temp_path = temp_file.name
+    previous_page_signature = None
 
     try:
 
-        query = text(f"""
-            SELECT *
-            FROM {quote_identifier(table_name)}
-            {where_clause}
-            ORDER BY _scef_row_id
-        """)
-
-        with engine.connect() as conn:
-
-            result = conn.execution_options(
-                stream_results=True
-            ).execute(
-                query,
-                params
-            )
-
-            writer = csv.writer(
-                temp_file
-            )
-
-            writer.writerow(
-                result.keys()
-            )
+        with create_api_session() as session:
 
             while True:
 
-                rows = result.fetchmany(
-                    CSV_BATCH_SIZE
-                )
-
-                if not rows:
+                if page_limit > 0 and pages >= page_limit:
                     break
 
-                writer.writerows(
-                    rows
+                status.info(
+                    f"Requesting page {pages + 1:,} | "
+                    f"Offset: {offset:,} | "
+                    f"Batch size: {current_batch_size:,}"
                 )
 
-        temp_file.close()
-
-        return temp_path
-
-    except Exception:
-
-        temp_file.close()
-
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
-
-        raise
-
-
-# ==========================================================
-# 17. STREAMLIT NAVIGATION
-# ==========================================================
-
-active_tab = st.segmented_control(
-    "Navigation Tabs",
-    [
-        "Tracking WO",
-        "Material Overview",
-        "MRP Review"
-    ],
-    default="Tracking WO"
-)
-
-if active_tab is None:
-    active_tab = "Tracking WO"
-
-cfg = CONFIG[active_tab]
-
-st.title(
-    cfg["title"]
-)
-
-
-# ==========================================================
-# 18. INTERNAL API PARAMETERS
-# ==========================================================
-
-api_url = cfg["endpoint"]
-
-origin_url = ORIGIN_URL
-
-country = COUNTRY
-
-table_name = cfg["table"]
-
-auth_token = get_api_token(cfg)
-
-
-# ==========================================================
-# 19. SIDEBAR
-# ==========================================================
-
-with st.sidebar:
-
-    st.header("Refresh Data")
-
-    # ------------------------------------------------------
-    # API AUTHENTICATION
-    # ------------------------------------------------------
-
-    st.subheader("API Authentication")
-
-    if auth_token:
-
-        st.success(
-            "Bearer Token Configured"
-        )
-
-        st.caption(
-            "Authentication token loaded "
-            "automatically from Streamlit Secrets."
-        )
-
-    else:
-
-        st.error(
-            "Bearer Token Not Configured"
-        )
-
-        st.caption(
-            f"Add {cfg['token_secret']} "
-            "to Streamlit Cloud Secrets."
-        )
-
-    st.divider()
-
-    # ------------------------------------------------------
-    # API EXTRACTION PARAMETERS
-    # ------------------------------------------------------
-
-    apply_filter = st.checkbox(
-        "Apply Default Filter",
-        value=False,
-        disabled=cfg["default_filter"] is None,
-        key=f"filter_{active_tab}"
-    )
-
-    batch_size = st.number_input(
-        "Rows per API Call",
-        min_value=25,
-        max_value=100000,
-        value=1000,
-        step=25,
-        key=f"batch_{active_tab}"
-    )
-
-    max_pages = st.number_input(
-        "Max Pages (0 = All)",
-        min_value=0,
-        max_value=100000,
-        value=0,
-        step=1,
-        key=f"pages_{active_tab}"
-    )
-
-    delay_sec = st.slider(
-        "Delay Between Calls (sec)",
-        min_value=0.0,
-        max_value=2.0,
-        value=0.2,
-        step=0.1,
-        key=f"delay_{active_tab}"
-    )
-
-    refresh_data = st.button(
-        cfg["button"],
-        type="primary",
-        use_container_width=True,
-        disabled=not bool(auth_token),
-        key=f"refresh_{active_tab}"
-    )
-
-    st.divider()
-
-    # ------------------------------------------------------
-    # DATABASE INFORMATION
-    # ------------------------------------------------------
-
-    st.subheader("Database Information")
-
-    st.metric(
-        "Database Size",
-        f"{get_database_size():.2f} MB"
-    )
-
-    st.caption(
-        "Database: Shared PostgreSQL"
-    )
-
-    st.caption(
-        "Tracking WO, Material Overview and "
-        "MRP Review are accessible by other "
-        "authorized Streamlit applications."
-    )
-
-    st.caption(
-        "Saved records are available without "
-        "a SCEF Bearer Token."
-    )
-
-
-# ==========================================================
-# 20. REFRESH DATABASE
-# ==========================================================
-
-if refresh_data:
-
-    if not auth_token:
-
-        st.error(
-            f"Missing API token. Configure "
-            f"{cfg['token_secret']} "
-            "in Streamlit Secrets."
-        )
-
-    else:
-
-        filters = []
-
-        if apply_filter and cfg["default_filter"]:
-
-            filters = [
-                cfg["default_filter"]
-            ]
-
-        headers = build_headers(
-            token=auth_token,
-            origin=origin_url
-        )
-
-        try:
-
-            with st.spinner(
-                "Extracting and saving SCEF records..."
-            ):
-
-                total_saved = fetch_and_save_to_postgresql(
-                    url=api_url,
-                    headers=headers,
-                    country=country,
-                    filters=filters,
-                    page_size=int(batch_size),
-                    page_limit=int(max_pages),
-                    delay=delay_sec,
-                    table_name=table_name
-                )
-
-            st.success(
-                f"{total_saved:,} records successfully "
-                "saved to shared PostgreSQL."
-            )
-
-        except requests.exceptions.HTTPError as e:
-
-            status_code = (
-                e.response.status_code
-                if e.response is not None
-                else None
-            )
-
-            if status_code in (401, 403):
-
-                st.error(
-                    "Authentication or authorization failed. "
-                    "Check the Bearer Token configured "
-                    "in Streamlit Secrets."
-                )
-
-            else:
-
-                st.error(
-                    f"API request failed with "
-                    f"HTTP status {status_code}."
-                )
-
-            st.info(
-                "Previously saved database records "
-                "have been preserved."
-            )
-
-        except Exception as e:
-
-            st.error(
-                f"Error refreshing data: {e}"
-            )
-
-            st.info(
-                "Previously saved database records "
-                "have been preserved."
-            )
-
-
-# ==========================================================
-# 21. DATABASE RECORD COUNT
-# ==========================================================
-
-if table_exists(table_name):
-
-    total_records = count_database_records(
-        table_name
-    )
-
-    st.success(
-        f"{total_records:,} records available "
-        "in the shared PostgreSQL database."
-    )
-
-    last_refresh = get_last_refresh(
-        table_name
-    )
-
-    if last_refresh:
-
-        st.caption(
-            "Last successful refresh (UTC): "
-            f"{last_refresh[0]}"
-        )
-
-    # ======================================================
-    # 22. SEARCH AND FILTER
-    # ======================================================
-
-    st.subheader(
-        "Search Database"
-    )
-
-    col_search, col_filter = st.columns(
-        [3, 1]
-    )
-
-    with col_search:
-
-        search_term = st.text_input(
-            "Search All Columns",
-            placeholder=(
-                "WO number, material number, "
-                "description, plant, planned order..."
-            ),
-            key=f"search_{active_tab}"
-        )
-
-    recommendation = "All"
-
-    with col_filter:
-
-        if active_tab == "MRP Review":
-
-            options = get_recommendation_options(
-                table_name
-            )
-
-            recommendation = st.selectbox(
-                "Recommendation",
-                options,
-                key=f"recommendation_{active_tab}"
-            )
-
-    # ======================================================
-    # 23. FILTERED RECORD COUNT
-    # ======================================================
-
-    filtered_count = count_database_records(
-        table_name,
-        search_term,
-        recommendation
-    )
-
-    columns = get_table_columns(
-        table_name
-    )
-
-    # ======================================================
-    # 24. KPI METRICS
-    # ======================================================
-
-    col1, col2, col3 = st.columns(3)
-
-    with col1:
-
-        st.metric(
-            "Total Records",
-            f"{total_records:,}"
-        )
-
-    with col2:
-
-        st.metric(
-            "Filtered Records",
-            f"{filtered_count:,}"
-        )
-
-    with col3:
-
-        st.metric(
-            "Total Columns",
-            len(columns) - (
-                1
-                if "_scef_row_id" in columns
-                else 0
-            )
-        )
-
-    st.divider()
-
-    # ======================================================
-    # 25. SQL PAGINATION
-    # ======================================================
-
-    st.subheader(
-        "Database Records"
-    )
-
-    total_pages = max(
-        1,
-        math.ceil(
-            filtered_count / PAGE_SIZE
-        )
-    )
-
-    page_key = (
-        f"page_{active_tab}"
-    )
-
-    filter_key = (
-        f"last_filter_{active_tab}"
-    )
-
-    current_filter = (
-        search_term,
-        recommendation
-    )
-
-    if (
-        st.session_state.get(filter_key)
-        != current_filter
-    ):
-
-        st.session_state[filter_key] = (
-            current_filter
-        )
-
-        st.session_state[page_key] = 1
-
-    if page_key not in st.session_state:
-
-        st.session_state[page_key] = 1
-
-    if st.session_state[page_key] > total_pages:
-
-        st.session_state[page_key] = (
-            total_pages
-        )
-
-    page_number = st.number_input(
-        "Page Number",
-        min_value=1,
-        max_value=total_pages,
-        step=1,
-        key=page_key
-    )
-
-    page_df = load_database_page(
-        table_name=table_name,
-        page_number=page_number,
-        page_size=PAGE_SIZE,
-        search_term=search_term,
-        recommendation=recommendation
-    )
-
-    page_df = page_df.drop(
-        columns=["_scef_row_id"],
-        errors="ignore"
-    )
-
-    st.caption(
-        f"Page {page_number:,} of {total_pages:,} | "
-        f"{filtered_count:,} matching records"
-    )
-
-    st.dataframe(
-        page_df,
-        use_container_width=True,
-        height=650,
-        hide_index=True
-    )
-
-    # ======================================================
-    # 26. CSV EXPORT
-    # ======================================================
-
-    st.divider()
-
-    st.subheader(
-        "Export Database Records"
-    )
-
-    st.caption(
-        "CSV export processes the database in batches "
-        "without loading all records into a DataFrame."
-    )
-
-    export_key = (
-        f"export_path_{active_tab}"
-    )
-
-    if st.button(
-        "Prepare Filtered CSV",
-        key=f"prepare_csv_{active_tab}"
-    ):
-
-        try:
-
-            with st.spinner(
-                "Preparing CSV export..."
-            ):
-
-                csv_path = export_database_to_csv(
-                    table_name=table_name,
-                    search_term=search_term,
-                    recommendation=recommendation
-                )
-
-                old_path = st.session_state.get(
-                    export_key
-                )
-
-                if (
-                    old_path
-                    and old_path != csv_path
-                    and os.path.exists(old_path)
-                ):
-
-                    os.remove(old_path)
-
-                st.session_state[export_key] = (
-                    csv_path
-                )
-
-                st.session_state[
-                    f"export_filter_{active_tab}"
-                ] = (
-                    search_term,
-                    recommendation
-                )
-
-            st.success(
-                "CSV export prepared successfully."
-            )
-
-        except Exception as e:
-
-            st.error(
-                f"CSV export failed: {e}"
-            )
-
-    csv_path = st.session_state.get(
-        export_key
-    )
-
-    export_filter = st.session_state.get(
-        f"export_filter_{active_tab}"
-    )
-
-    if (
-        csv_path
-        and os.path.exists(csv_path)
-        and export_filter == (
-            search_term,
-            recommendation
-        )
-    ):
-
-        csv_size = os.path.getsize(
-            csv_path
-        )
-
-        st.caption(
-            f"Prepared CSV size: "
-            f"{csv_size / (1024 * 1024):.2f} MB"
-        )
-
-        if csv_size <= 20 * 1024 * 1024:
-
-            with open(
-                csv_path,
-                "rb"
-            ) as csv_file:
-
-                st.download_button(
-                    "📥 Download Filtered CSV",
-                    data=csv_file.read(),
-                    file_name=f"{table_name}.csv",
-                    mime="text/csv",
-                    use_container_width=True,
-                    key=f"download_csv_{active_tab}"
-                )
-
-        else:
-
-            st.warning(
-                "CSV exceeds the 20 MB download threshold. "
-                "Use a dedicated authenticated download "
-                "service for large exports."
-            )
-
-else:
-
-    st.warning(
-        "No saved database records found."
-    )
-
-    st.info(
-        "Configure the appropriate Bearer Token "
-        "in Streamlit Secrets and refresh the dataset. "
-        "After extraction, saved records will be "
-        "available to authorized applications."
-    )
+                # ------------------------------------------
+                # FETCH API PAGE
+                # ------------------------------------------
+
+                (
+                    items,
+                  
