@@ -555,4 +555,555 @@ def select_material_price(df):
 
     # If only one valuation exists, select it
     if len(df) == 1:
-        df.loc[:,
+        df.loc[:, "Price Selection"] = "Selected"
+
+    # If multiple valuations have no stock, do not guess
+    elif not df["Has Stock"].any():
+
+        df.loc[
+            :,
+            "Price Selection"
+        ] = "No Stock - Review"
+
+    # Flag unknown stock data
+    df.loc[
+        missing_stock_data & (len(df) > 1),
+        "Price Selection"
+    ] = "Stock Data Missing"
+
+    return df
+
+
+# ============================================================
+# EXCEL EXPORT
+# ============================================================
+
+def export_excel(
+    floc_df,
+    price_df,
+    selected_price_df
+):
+
+    output = BytesIO()
+
+    with pd.ExcelWriter(
+        output,
+        engine="openpyxl"
+    ) as writer:
+
+        sheets = {
+            "Functional Locations": floc_df,
+            "All Material Prices": price_df,
+            "Selected Prices": selected_price_df
+        }
+
+        for sheet_name, dataframe in sheets.items():
+
+            dataframe.to_excel(
+                writer,
+                sheet_name=sheet_name,
+                index=False
+            )
+
+            worksheet = writer.sheets[sheet_name]
+
+            worksheet.freeze_panes = "A2"
+            worksheet.auto_filter.ref = worksheet.dimensions
+
+            for column_cells in worksheet.columns:
+
+                column_letter = column_cells[0].column_letter
+
+                max_length = max(
+                    len(str(cell.value or ""))
+                    for cell in column_cells
+                )
+
+                worksheet.column_dimensions[
+                    column_letter
+                ].width = min(
+                    max(max_length + 3, 15),
+                    65
+                )
+
+    return output.getvalue()
+
+
+# ============================================================
+# SESSION STATE
+# ============================================================
+
+defaults = {
+    "floc_df": pd.DataFrame(),
+    "price_df": pd.DataFrame(),
+    "last_material": None,
+    "last_country": None,
+    "last_plant": None,
+    "last_refresh": None,
+    "floc_error": None,
+    "price_error": None
+}
+
+for key, value in defaults.items():
+
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+
+# ============================================================
+# SIDEBAR
+# ============================================================
+
+with st.sidebar:
+
+    st.header("API Connection")
+
+    st.info(
+        f"Authentication: {AUTH_METHOD.upper()}"
+    )
+
+    st.caption("Functional Location API")
+    st.code("/api/v1/material/floc-info")
+
+    st.caption("Material Price API")
+    st.code("/api/v1/material/material-price")
+
+    if st.session_state["last_refresh"]:
+
+        st.success("Last retrieval completed")
+
+        st.caption(
+            st.session_state["last_refresh"]
+        )
+
+    st.divider()
+
+    if st.button(
+        "Clear Retrieved Data",
+        use_container_width=True
+    ):
+
+        for key, value in defaults.items():
+            st.session_state[key] = value
+
+        st.rerun()
+
+
+# ============================================================
+# MATERIAL SEARCH
+# ============================================================
+
+col1, col2, col3 = st.columns([2, 1, 1])
+
+with col1:
+
+    material_number = st.text_input(
+        "Material Number",
+        value="1300035"
+    )
+
+with col2:
+
+    country = st.selectbox(
+        "Country",
+        ["Angola"]
+    )
+
+with col3:
+
+    plant_id = st.text_input(
+        "Plant ID",
+        value="AO60"
+    )
+
+
+retrieve = st.button(
+    "Retrieve Material Information",
+    type="primary"
+)
+
+
+# ============================================================
+# RETRIEVE API DATA
+# ============================================================
+
+if retrieve:
+
+    material_number = material_number.strip()
+    plant_id = plant_id.strip().upper()
+
+    if not material_number or not plant_id:
+
+        st.warning(
+            "Please enter Material Number and Plant ID."
+        )
+
+    else:
+
+        st.session_state["floc_df"] = pd.DataFrame()
+        st.session_state["price_df"] = pd.DataFrame()
+        st.session_state["floc_error"] = None
+        st.session_state["price_error"] = None
+
+        st.session_state["last_material"] = material_number
+        st.session_state["last_country"] = country
+        st.session_state["last_plant"] = plant_id
+
+        # Functional Location
+        try:
+
+            with st.spinner(
+                "Retrieving Functional Locations..."
+            ):
+
+                floc_data = get_floc_data(
+                    material_number,
+                    country
+                )
+
+                st.session_state["floc_df"] = (
+                    normalize_floc(floc_data)
+                )
+
+        except Exception as error:
+
+            st.session_state["floc_error"] = str(error)
+
+        # Material Price
+        try:
+
+            with st.spinner(
+                "Retrieving Material Prices..."
+            ):
+
+                price_data = get_material_price(
+                    material_number,
+                    country,
+                    plant_id
+                )
+
+                price_df = normalize_price(price_data)
+
+                if not price_df.empty:
+
+                    price_df = select_material_price(
+                        price_df
+                    )
+
+                st.session_state["price_df"] = price_df
+
+        except Exception as error:
+
+            st.session_state["price_error"] = str(error)
+
+        st.session_state["last_refresh"] = (
+            datetime.now(timezone.utc)
+            .strftime("%Y-%m-%d %H:%M:%S UTC")
+        )
+
+
+# ============================================================
+# DATA TABS
+# ============================================================
+
+tab1, tab2, tab3 = st.tabs([
+    "Functional Locations",
+    "Material Prices",
+    "Combined Overview"
+])
+
+
+# ============================================================
+# TAB 1 - FUNCTIONAL LOCATIONS
+# ============================================================
+
+with tab1:
+
+    st.subheader("Functional Location Information")
+
+    if st.session_state["floc_error"]:
+
+        st.error(st.session_state["floc_error"])
+
+    floc_df = st.session_state["floc_df"].copy()
+
+    if not floc_df.empty:
+
+        col1, col2, col3 = st.columns(3)
+
+        with col1:
+
+            st.metric(
+                "Total Functional Locations",
+                len(floc_df)
+            )
+
+        with col2:
+
+            st.metric(
+                "Total Sites",
+                floc_df["Site"].nunique()
+            )
+
+        with col3:
+
+            vital_count = (
+                floc_df["FLOCCriticality"]
+                .str.lower()
+                .str.strip()
+                .eq("vital")
+                .sum()
+            )
+
+            st.metric(
+                "Vital Locations",
+                int(vital_count)
+            )
+
+        sites = sorted(
+            floc_df["Site"].dropna().unique()
+        )
+
+        selected_sites = st.multiselect(
+            "Filter by Site",
+            sites,
+            default=sites
+        )
+
+        filtered_floc = floc_df[
+            floc_df["Site"].isin(selected_sites)
+        ]
+
+        st.dataframe(
+            filtered_floc,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        if not filtered_floc.empty:
+
+            site_summary = (
+                filtered_floc.groupby("Site")
+                .size()
+                .reset_index(name="Total FLOC")
+            )
+
+            st.bar_chart(
+                site_summary.set_index("Site")
+            )
+
+    elif not st.session_state["floc_error"]:
+
+        st.info(
+            "Retrieve a material to display Functional Locations."
+        )
+
+
+# ============================================================
+# TAB 2 - MATERIAL PRICES
+# ============================================================
+
+with tab2:
+
+    st.subheader("Material Price Information")
+
+    if st.session_state["price_error"]:
+
+        st.error(st.session_state["price_error"])
+
+    price_df = st.session_state["price_df"].copy()
+
+    if not price_df.empty:
+
+        selected_df = price_df[
+            price_df["Price Selection"] == "Selected"
+        ].copy()
+
+        col1, col2, col3 = st.columns(3)
+
+        with col1:
+
+            st.metric(
+                "Total Valuation Records",
+                len(price_df)
+            )
+
+        with col2:
+
+            st.metric(
+                "Selected Price Records",
+                len(selected_df)
+            )
+
+        with col3:
+
+            st.metric(
+                "Total Selected Stock Value USD",
+                f"{selected_df['Stock Value USD'].sum():,.2f}"
+            )
+
+        st.markdown("### Selected Material Price")
+
+        if not selected_df.empty:
+
+            st.dataframe(
+                selected_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            if len(selected_df) == 1:
+
+                selected_price = selected_df[
+                    "Price USD"
+                ].iloc[0]
+
+                if pd.notna(selected_price):
+
+                    st.metric(
+                        "Selected Material Price USD",
+                        f"{selected_price:,.2f}"
+                    )
+
+            else:
+
+                st.warning(
+                    "Multiple valuation records have non-zero "
+                    "stock quantity or stock value. "
+                    "All qualifying records are retained."
+                )
+
+        else:
+
+            st.warning(
+                "No material price was selected. "
+                "Review stock quantities and values."
+            )
+
+        st.markdown("### All Material Valuations")
+
+        st.dataframe(
+            price_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+    elif not st.session_state["price_error"]:
+
+        st.info(
+            "Retrieve a material to display Material Prices."
+        )
+
+
+# ============================================================
+# TAB 3 - COMBINED OVERVIEW
+# ============================================================
+
+with tab3:
+
+    st.subheader("Material Combined Overview")
+
+    floc_df = st.session_state["floc_df"].copy()
+    price_df = st.session_state["price_df"].copy()
+
+    if (
+        not floc_df.empty
+        or not price_df.empty
+    ):
+
+        st.markdown(
+            f"**Material Number:** "
+            f"{st.session_state['last_material']}"
+        )
+
+        st.markdown(
+            f"**Country:** "
+            f"{st.session_state['last_country']}"
+        )
+
+        st.markdown(
+            f"**Plant:** "
+            f"{st.session_state['last_plant']}"
+        )
+
+        selected_df = pd.DataFrame()
+
+        if not price_df.empty:
+
+            selected_df = price_df[
+                price_df["Price Selection"] == "Selected"
+            ].copy()
+
+        col1, col2, col3 = st.columns(3)
+
+        with col1:
+
+            st.metric(
+                "Functional Locations",
+                len(floc_df)
+            )
+
+        with col2:
+
+            st.metric(
+                "Selected Valuations",
+                len(selected_df)
+            )
+
+        with col3:
+
+            st.metric(
+                "Selected Stock Value USD",
+                f"{selected_df['Stock Value USD'].sum():,.2f}"
+                if not selected_df.empty
+                else "0.00"
+            )
+
+        st.markdown("### Selected Material Prices")
+
+        if not selected_df.empty:
+
+            st.dataframe(
+                selected_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+        st.markdown("### Functional Locations")
+
+        if not floc_df.empty:
+
+            st.dataframe(
+                floc_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+        st.divider()
+
+        excel_data = export_excel(
+            floc_df,
+            price_df,
+            selected_df
+        )
+
+        st.download_button(
+            label="Download Complete Material Information",
+            data=excel_data,
+            file_name=(
+                f"Material_"
+                f"{st.session_state['last_material']}_Overview.xlsx"
+            ),
+            mime=(
+                "application/vnd.openxmlformats-officedocument."
+                "spreadsheetml.sheet"
+            ),
+            use_container_width=True
+        )
+
+    else:
+
+        st.info(
+            "Retrieve material information to display "
+            "the combined overview."
+        )
