@@ -1,6 +1,25 @@
+# ============================================================
+# STREAMLIT MAINTENANCE & MATERIAL MANAGEMENT DASHBOARD
+# REST API + POSTGRESQL + OFFSET PAGINATION
+# ============================================================
+#
+# Install:
+# pip install streamlit pandas requests sqlalchemy psycopg2-binary openpyxl
+#
+# Streamlit secrets:
+#
+# DATABASE_URL = "postgresql+psycopg2://..."
+# API_BASE_URL = "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+# API_BEARER_TOKEN = ""
+# API_COOKIE = ""
+# API_COUNTRY = "Angola"
+#
+# Authentication must be authorized by the API provider.
+#
+# ============================================================
+
 import io
 import json
-import time
 import hashlib
 import logging
 from datetime import datetime, timezone
@@ -15,21 +34,28 @@ from urllib3.util.retry import Retry
 from sqlalchemy import (
     create_engine,
     Column,
-    String,
-    Text,
-    DateTime,
     Integer,
+    String,
+    DateTime,
+    Index,
     select,
     delete,
     func,
-    Index,
 )
-from sqlalchemy.orm import declarative_base, sessionmaker
-from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
+
+from sqlalchemy.orm import (
+    declarative_base,
+    sessionmaker,
+)
+
+from sqlalchemy.dialects.postgresql import (
+    JSONB,
+    insert as pg_insert,
+)
 
 
 # ============================================================
-# 1. APPLICATION CONFIGURATION
+# 1. PAGE CONFIGURATION
 # ============================================================
 
 st.set_page_config(
@@ -40,122 +66,222 @@ st.set_page_config(
 )
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("maintenance_dashboard")
+logger = logging.getLogger(__name__)
 
+
+# ============================================================
+# 2. APPLICATION STYLING
+# ============================================================
+
+st.markdown(
+    """
+    <style>
+    .block-container {
+        padding-top: 1.5rem;
+        padding-bottom: 2rem;
+        max-width: 100%;
+    }
+
+    div[data-testid="stMetric"] {
+        background-color: rgba(128,128,128,0.07);
+        border: 1px solid rgba(128,128,128,0.15);
+        border-radius: 10px;
+        padding: 15px;
+    }
+
+    div[data-testid="stMetricLabel"] {
+        font-size: 14px;
+        font-weight: 600;
+    }
+
+    div[data-testid="stMetricValue"] {
+        font-size: 25px;
+        font-weight: 700;
+    }
+
+    .stButton button {
+        border-radius: 8px;
+        font-weight: 600;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# ============================================================
+# 3. SECRETS
+# ============================================================
 
 def get_secret(name, default=None):
+
     try:
         return st.secrets.get(name, default)
+
     except Exception:
         return default
 
 
-DATABASE_URL = get_secret("DATABASE_URL")
+DATABASE_URL = get_secret(
+    "DATABASE_URL",
+    "",
+)
 
 API_BASE_URL = get_secret(
     "API_BASE_URL",
-    "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+    "https://azrpscefappgwweb.scef.iasp.tgscloud.net",
 ).rstrip("/")
 
-API_BEARER_TOKEN = get_secret("API_BEARER_TOKEN", "")
-API_COOKIE = get_secret("API_COOKIE", "")
+API_BEARER_TOKEN = get_secret(
+    "API_BEARER_TOKEN",
+    "",
+)
 
-COUNTRY = get_secret("API_COUNTRY", "Angola")
+API_COOKIE = get_secret(
+    "API_COOKIE",
+    "",
+)
+
+API_COUNTRY = get_secret(
+    "API_COUNTRY",
+    "Angola",
+)
 
 REQUEST_TIMEOUT = 60
+
 MAX_API_PAGES = 2000
+
 MAX_API_RECORDS = 500000
-DEFAULT_PAGE_SIZE = 100
 
-# IMPORTANT:
-# The request payloads must be checked against the browser's
-# Network > Payload tab.
-#
-# The defaults below are configurable examples.
-# They are NOT confirmed API request contracts.
+DEFAULT_BATCH_SIZE = 100
 
+
+# ============================================================
+# 4. API PAYLOAD
+# ============================================================
+
+def default_payload():
+
+    return {
+        "apiName": None,
+        "count": DEFAULT_BATCH_SIZE,
+        "country": API_COUNTRY,
+        "currentFilters": [],
+        "offset": 0,
+        "sortColumn": None,
+        "sortDirection": None,
+        "viewName": None,
+    }
+
+
+# ============================================================
+# 5. MODULE CONFIGURATION
+# ============================================================
 
 MODULES = {
+
     "Tracking WO": {
         "key": "tracking_wo",
         "endpoint": "/api/v1/wo/tracking-for-wo",
         "method": "POST",
-        "payload": {},
+        "payload": default_payload(),
     },
 
     "Material Overview": {
         "key": "material_overview",
         "endpoint": "/api/v1/material/availability-on-stock",
         "method": "POST",
-        "payload": {},
+        "payload": default_payload(),
     },
 
     "MRP Review": {
         "key": "mrp_review",
         "endpoint": "/api/v1/mrp/list",
         "method": "POST",
-        "payload": {},
+        "payload": default_payload(),
     },
 
     "Tracking PR": {
         "key": "tracking_pr",
         "endpoint": "",
         "method": "POST",
-        "payload": {},
+        "payload": default_payload(),
     },
 
     "Tracking PO": {
         "key": "tracking_po",
         "endpoint": "",
         "method": "POST",
-        "payload": {},
+        "payload": default_payload(),
     },
+
 }
 
 
 # ============================================================
-# 2. POSTGRESQL DATABASE
+# 6. DATABASE MODEL
 # ============================================================
 
 Base = declarative_base()
 
 
 class DataRecord(Base):
+
     __tablename__ = "maintenance_records"
 
-    id = Column(Integer, primary_key=True, autoincrement=True)
+    id = Column(
+        Integer,
+        primary_key=True,
+        autoincrement=True,
+    )
 
-    module = Column(String(100), nullable=False)
+    module = Column(
+        String(100),
+        nullable=False,
+    )
 
-    record_hash = Column(String(64), nullable=False)
+    record_hash = Column(
+        String(64),
+        nullable=False,
+    )
 
-    data = Column(JSONB, nullable=False)
+    data = Column(
+        JSONB,
+        nullable=False,
+    )
 
     updated_at = Column(
         DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
 
     __table_args__ = (
+
         Index(
             "idx_module_hash",
             "module",
             "record_hash",
             unique=True,
         ),
+
         Index(
             "idx_module_updated",
             "module",
             "updated_at",
         ),
+
     )
 
+
+# ============================================================
+# 7. DATABASE CONNECTION
+# ============================================================
 
 @st.cache_resource
 def get_database():
 
     if not DATABASE_URL:
+
         raise RuntimeError(
             "DATABASE_URL is missing from Streamlit secrets."
         )
@@ -183,7 +309,7 @@ def get_database():
 
 
 # ============================================================
-# 3. API CONNECTION
+# 8. API SESSION
 # ============================================================
 
 @st.cache_resource
@@ -197,8 +323,17 @@ def get_api_session():
         read=0,
         status=3,
         backoff_factor=1,
-        status_forcelist=[429, 502, 503, 504],
-        allowed_methods=["GET", "HEAD", "OPTIONS"],
+        status_forcelist=[
+            429,
+            502,
+            503,
+            504,
+        ],
+        allowed_methods=[
+            "GET",
+            "HEAD",
+            "OPTIONS",
+        ],
         respect_retry_after_header=True,
     )
 
@@ -208,8 +343,15 @@ def get_api_session():
         pool_maxsize=10,
     )
 
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
+    session.mount(
+        "https://",
+        adapter,
+    )
+
+    session.mount(
+        "http://",
+        adapter,
+    )
 
     session.headers.update({
         "Accept": "application/json",
@@ -219,112 +361,111 @@ def get_api_session():
     return session
 
 
+# ============================================================
+# 9. AUTHENTICATION HEADERS
+# ============================================================
+
 def build_headers():
 
     headers = {}
 
     if API_BEARER_TOKEN:
+
         headers["Authorization"] = (
             f"Bearer {API_BEARER_TOKEN}"
         )
 
     if API_COOKIE:
+
         headers["Cookie"] = API_COOKIE
 
     return headers
 
 
+# ============================================================
+# 10. API REQUEST
+# ============================================================
+
 def api_request(
     endpoint,
     method="POST",
     payload=None,
-    params=None,
 ):
 
     if not endpoint:
-        raise ValueError("API endpoint is not configured.")
+
+        raise ValueError(
+            "API endpoint is not configured."
+        )
 
     url = API_BASE_URL + endpoint
 
     session = get_api_session()
 
-    headers = build_headers()
-
     method = method.upper()
 
-    request_kwargs = {
-        "headers": headers,
+    kwargs = {
+        "headers": build_headers(),
         "timeout": REQUEST_TIMEOUT,
     }
 
-    if params is not None:
-        request_kwargs["params"] = params
+    if method == "POST":
 
-    if method in ("POST", "PUT", "PATCH"):
-        request_kwargs["json"] = payload or {}
+        kwargs["json"] = payload or {}
+
+    elif method == "GET":
+
+        kwargs["params"] = payload or {}
+
+    else:
+
+        raise ValueError(
+            f"Unsupported HTTP method: {method}"
+        )
 
     response = session.request(
         method,
         url,
-        **request_kwargs,
+        **kwargs,
     )
 
     if response.status_code in (401, 403):
+
         raise PermissionError(
-            "API authentication failed or access is denied. "
+            "API authentication failed. "
             "Check your authorized credentials."
         )
 
     response.raise_for_status()
 
     try:
+
         return response.json()
 
     except ValueError:
+
         raise RuntimeError(
-            "The API did not return valid JSON. "
-            "Check authentication and endpoint configuration."
+            "API response is not valid JSON."
         )
 
 
 # ============================================================
-# 4. API RESPONSE NORMALIZATION
+# 11. API RESPONSE NORMALIZATION
 # ============================================================
 
 def extract_records(response):
 
-    """
-    Supports common API response structures:
-
-    [
-        {...},
-        {...}
-    ]
-
-    {
-        "data": [...]
-    }
-
-    {
-        "content": [...]
-    }
-
-    {
-        "data": {
-            "items": [...]
-        }
-    }
-    """
-
     if isinstance(response, list):
+
         return response
 
     if not isinstance(response, dict):
+
         raise ValueError(
-            "Unsupported API response structure."
+            "Unsupported API response format."
         )
 
-    keys = [
+    possible_keys = [
         "content",
         "items",
         "records",
@@ -334,147 +475,153 @@ def extract_records(response):
         "list",
     ]
 
-    for key in keys:
+    for key in possible_keys:
 
         value = response.get(key)
 
         if isinstance(value, list):
+
             return value
 
         if isinstance(value, dict):
+
             try:
+
                 return extract_records(value)
+
             except ValueError:
-                pass
+
+                continue
 
     raise ValueError(
-        "Could not locate records in the API response. "
-        "Inspect the response JSON and adjust extract_records()."
+        "Could not locate records in API response. "
+        "Inspect the Network Response tab."
     )
 
+
+# ============================================================
+# 12. TOTAL RECORD DETECTION
+# ============================================================
 
 def get_total_records(response):
 
     if not isinstance(response, dict):
+
         return None
 
-    for key in [
+    possible_keys = [
         "totalElements",
         "totalRecords",
         "totalCount",
         "total",
-        "count",
-    ]:
+    ]
+
+    for key in possible_keys:
 
         value = response.get(key)
 
-        if isinstance(value, int) and not isinstance(value, bool):
+        if (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+        ):
+
             return value
 
-    for key in ["data", "pagination", "page"]:
+    for key in [
+        "data",
+        "pagination",
+        "page",
+    ]:
 
         nested = response.get(key)
 
         if isinstance(nested, dict):
 
-            result = get_total_records(nested)
+            total = get_total_records(nested)
 
-            if result is not None:
-                return result
+            if total is not None:
+
+                return total
 
     return None
 
 
-def get_last_page(response):
+# ============================================================
+# 13. LAST PAGE DETECTION
+# ============================================================
+
+def is_last_page(response):
 
     if not isinstance(response, dict):
+
         return None
 
     if response.get("last") is True:
+
         return True
 
     if response.get("hasNext") is False:
+
         return True
 
-    for key in ["data", "pagination", "page"]:
+    for key in [
+        "data",
+        "pagination",
+        "page",
+    ]:
 
         nested = response.get(key)
 
         if isinstance(nested, dict):
 
-            result = get_last_page(nested)
+            result = is_last_page(nested)
 
             if result is not None:
+
                 return result
 
     return None
 
 
 # ============================================================
-# 5. PAGINATION
+# 14. OFFSET PAGINATION
 # ============================================================
 
 def fetch_all_records(
     module_config,
-    page_size=100,
-    pagination_mode="page",
-    page_start=0,
-    page_field="page",
-    size_field="size",
+    batch_size=100,
     progress_callback=None,
 ):
 
-    """
-    Pagination modes:
-
-    page:
-        {"page": 0, "size": 100}
-
-    offset:
-        {"offset": 0, "limit": 100}
-
-    none:
-        Single API request.
-
-    The exact mode must match the source API.
-    """
-
     endpoint = module_config["endpoint"]
 
-    method = module_config["method"]
+    method = module_config.get(
+        "method",
+        "POST",
+    )
 
-    base_payload = module_config.get("payload", {})
+    base_payload = default_payload()
+
+    base_payload.update(
+        module_config.get(
+            "payload",
+            {},
+        )
+    )
 
     all_records = []
 
+    offset = 0
+
     seen_pages = set()
 
-    total_expected = None
+    for page_number in range(MAX_API_PAGES):
 
-    max_pages = (
-        1 if pagination_mode == "none"
-        else MAX_API_PAGES
-    )
+        payload = base_payload.copy()
 
-    for page_index in range(max_pages):
+        payload["offset"] = offset
 
-        payload = dict(base_payload)
-
-        if pagination_mode == "page":
-
-            payload[page_field] = (
-                page_start + page_index
-            )
-
-            payload[size_field] = page_size
-
-        elif pagination_mode == "offset":
-
-            payload["offset"] = (
-                page_index * page_size
-            )
-
-            payload["limit"] = page_size
+        payload["count"] = batch_size
 
         response = api_request(
             endpoint=endpoint,
@@ -485,10 +632,10 @@ def fetch_all_records(
         records = extract_records(response)
 
         if not records:
+
             break
 
-        # Detect repeated pages to avoid infinite loops.
-        page_signature = hashlib.sha256(
+        page_hash = hashlib.sha256(
             json.dumps(
                 records,
                 sort_keys=True,
@@ -496,65 +643,75 @@ def fetch_all_records(
             ).encode("utf-8")
         ).hexdigest()
 
-        if page_signature in seen_pages:
+        if page_hash in seen_pages:
+
             raise RuntimeError(
-                "The API returned a repeated page. "
-                "Check the pagination configuration."
+                "Repeated API page detected. "
+                "Check API pagination."
             )
 
-        seen_pages.add(page_signature)
+        seen_pages.add(page_hash)
 
         all_records.extend(records)
 
-        total_expected = get_total_records(response)
+        total = get_total_records(response)
 
         if progress_callback:
+
             progress_callback(
                 len(all_records),
-                total_expected,
+                total,
             )
 
-        if len(all_records) >= MAX_API_RECORDS:
+        if len(all_records) > MAX_API_RECORDS:
+
             raise RuntimeError(
-                "Maximum API record limit reached. "
-                "Use smaller extraction ranges."
+                "Maximum API record limit exceeded."
             )
 
-        if pagination_mode == "none":
-            break
+        if is_last_page(response) is True:
 
-        if get_last_page(response) is True:
             break
 
         if (
-            total_expected is not None
-            and len(all_records) >= total_expected
+            total is not None
+            and len(all_records) >= total
         ):
+
             break
 
-        if len(records) < page_size:
+        if len(records) < batch_size:
+
             break
+
+        offset += batch_size
 
     else:
+
         raise RuntimeError(
-            "Maximum page limit reached before pagination "
-            "was confirmed complete."
+            "Maximum pagination limit reached."
         )
 
     return all_records
 
 
 # ============================================================
-# 6. DATABASE STORAGE
+# 15. RECORD NORMALIZATION
 # ============================================================
 
 def normalize_record(record):
 
     if not isinstance(record, dict):
-        return {"value": record}
+
+        return {
+            "value": record
+        }
 
     return json.loads(
-        json.dumps(record, default=str)
+        json.dumps(
+            record,
+            default=str,
+        )
     )
 
 
@@ -572,22 +729,15 @@ def create_record_hash(record):
     ).hexdigest()
 
 
+# ============================================================
+# 16. POSTGRESQL STORAGE
+# ============================================================
+
 def save_records(
     module,
     records,
     replace_existing=True,
 ):
-
-    """
-    Atomic replacement:
-    Existing records remain available if the import fails.
-
-    Exact duplicate JSON records are removed.
-    Distinct rows with different JSON content are retained.
-
-    For long-term incremental updates, replace the content
-    hash with a stable business key from the source API.
-    """
 
     engine, SessionLocal = get_database()
 
@@ -597,9 +747,13 @@ def save_records(
 
     for record in records:
 
-        normalized = normalize_record(record)
+        normalized = normalize_record(
+            record
+        )
 
-        record_hash = create_record_hash(normalized)
+        record_hash = create_record_hash(
+            normalized
+        )
 
         prepared[record_hash] = {
             "module": module,
@@ -608,7 +762,9 @@ def save_records(
             "updated_at": now,
         }
 
-    values = list(prepared.values())
+    values = list(
+        prepared.values()
+    )
 
     batch_size = 500
 
@@ -622,7 +778,11 @@ def save_records(
                 )
             )
 
-        for start in range(0, len(values), batch_size):
+        for start in range(
+            0,
+            len(values),
+            batch_size,
+        ):
 
             batch = values[
                 start:start + batch_size
@@ -650,24 +810,41 @@ def save_records(
     return len(values)
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+# ============================================================
+# 17. LOAD DATA
+# ============================================================
+
+@st.cache_data(
+    ttl=300,
+    show_spinner=False,
+)
 def load_records(module):
 
     engine, SessionLocal = get_database()
 
     with SessionLocal() as session:
 
-        result = session.execute(
-            select(DataRecord.data).where(
+        records = session.execute(
+            select(
+                DataRecord.data
+            ).where(
                 DataRecord.module == module
             )
         ).scalars().all()
 
-    if not result:
+    if not records:
+
         return pd.DataFrame()
 
-    return pd.json_normalize(result, sep="_")
+    return pd.json_normalize(
+        records,
+        sep="_",
+    )
 
+
+# ============================================================
+# 18. DATABASE STATISTICS
+# ============================================================
 
 def get_database_statistics():
 
@@ -695,31 +872,32 @@ def get_database_statistics():
 
 
 # ============================================================
-# 7. DATA CLEANING
+# 19. DATAFRAME CLEANING
 # ============================================================
 
 def clean_dataframe(df):
 
     if df.empty:
+
         return df
 
     df = df.copy()
 
-    # Normalize column labels.
     df.columns = [
         str(column).strip()
         for column in df.columns
     ]
 
-    # Convert nested objects to JSON strings.
     for column in df.columns:
 
-        if df[column].map(
+        contains_nested = df[column].map(
             lambda value: isinstance(
                 value,
                 (dict, list),
             )
-        ).any():
+        ).any()
+
+        if contains_nested:
 
             df[column] = df[column].apply(
                 lambda value: (
@@ -728,7 +906,10 @@ def clean_dataframe(df):
                         ensure_ascii=False,
                         default=str,
                     )
-                    if isinstance(value, (dict, list))
+                    if isinstance(
+                        value,
+                        (dict, list),
+                    )
                     else value
                 )
             )
@@ -736,36 +917,50 @@ def clean_dataframe(df):
     return df
 
 
+# ============================================================
+# 20. COLUMN DETECTION
+# ============================================================
+
 def find_column(df, candidates):
 
     normalized = {
-        str(column).lower().replace(
-            " ", ""
-        ).replace(
-            "_", ""
-        ): column
+        str(column)
+        .lower()
+        .replace(" ", "")
+        .replace("_", ""): column
+
         for column in df.columns
     }
 
     for candidate in candidates:
 
-        key = candidate.lower().replace(
-            " ", ""
-        ).replace(
-            "_", ""
+        key = (
+            candidate
+            .lower()
+            .replace(" ", "")
+            .replace("_", "")
         )
 
         if key in normalized:
+
             return normalized[key]
 
     return None
 
 
+# ============================================================
+# 21. NUMERIC CONVERSION
+# ============================================================
+
 def numeric_series(df, candidates):
 
-    column = find_column(df, candidates)
+    column = find_column(
+        df,
+        candidates,
+    )
 
     if column is None:
+
         return pd.Series(
             0.0,
             index=df.index,
@@ -774,22 +969,37 @@ def numeric_series(df, candidates):
     series = df[column]
 
     if pd.api.types.is_numeric_dtype(series):
+
         return pd.to_numeric(
             series,
             errors="coerce",
         ).fillna(0)
 
-    text = series.astype(str).str.strip()
+    text = (
+        series
+        .astype(str)
+        .str.strip()
+    )
 
-    # Handles common comma-decimal values.
     comma_decimal = (
-        text.str.contains(",", regex=False)
-        & ~text.str.contains(".", regex=False)
+        text.str.contains(
+            ",",
+            regex=False,
+        )
+        &
+        ~text.str.contains(
+            ".",
+            regex=False,
+        )
     )
 
     text.loc[comma_decimal] = (
         text.loc[comma_decimal]
-        .str.replace(",", ".", regex=False)
+        .str.replace(
+            ",",
+            ".",
+            regex=False,
+        )
     )
 
     return pd.to_numeric(
@@ -799,22 +1009,28 @@ def numeric_series(df, candidates):
 
 
 # ============================================================
-# 8. FILTERS
+# 22. DYNAMIC FILTERS
 # ============================================================
 
 def apply_filters(df, module_key):
 
     if df.empty:
+
         return df
 
     filtered = df.copy()
 
-    st.markdown("### Filters")
+    st.subheader(
+        "Filters"
+    )
 
     search = st.text_input(
-        "Search across all columns",
+        "Search all columns",
+        placeholder=(
+            "Material number, work order, "
+            "plant, description, status..."
+        ),
         key=f"search_{module_key}",
-        placeholder="Material number, WO, plant, description...",
     )
 
     if search:
@@ -837,7 +1053,9 @@ def apply_filters(df, module_key):
                 )
             )
 
-        filtered = filtered.loc[mask]
+        filtered = filtered.loc[
+            mask
+        ]
 
     preferred_filters = [
         ["plant", "plantName"],
@@ -867,52 +1085,57 @@ def apply_filters(df, module_key):
             column is not None
             and column not in available_columns
         ):
-            available_columns.append(column)
 
-    if available_columns:
+            available_columns.append(
+                column
+            )
 
-        with st.expander(
-            "Advanced filters",
-            expanded=False,
-        ):
+    with st.expander(
+        "Advanced Filters",
+        expanded=False,
+    ):
 
-            for column in available_columns:
+        for column in available_columns:
 
-                values = sorted(
+            values = sorted(
+                filtered[column]
+                .dropna()
+                .astype(str)
+                .unique()
+                .tolist()
+            )
+
+            if len(values) > 500:
+
+                continue
+
+            selected = st.multiselect(
+                column,
+                options=values,
+                key=(
+                    f"{module_key}_{column}"
+                ),
+            )
+
+            if selected:
+
+                filtered = filtered[
                     filtered[column]
-                    .dropna()
                     .astype(str)
-                    .unique()
-                    .tolist()
-                )
-
-                if len(values) > 500:
-                    continue
-
-                selected = st.multiselect(
-                    column,
-                    options=values,
-                    key=f"{module_key}_{column}",
-                )
-
-                if selected:
-
-                    filtered = filtered[
-                        filtered[column]
-                        .astype(str)
-                        .isin(selected)
-                    ]
+                    .isin(selected)
+                ]
 
     return filtered
 
 
 # ============================================================
-# 9. KPI DASHBOARDS
+# 23. KPI DASHBOARD
 # ============================================================
 
 def display_kpis(df, module_key):
 
     if df.empty:
+
         return
 
     if module_key == "tracking_wo":
@@ -1008,11 +1231,16 @@ def display_kpis(df, module_key):
                 .str.strip()
             )
 
-            dead = (status == "dead").sum()
+            dead = (
+                status == "dead"
+            ).sum()
 
-            slow = (status == "slow").sum()
+            slow = (
+                status == "slow"
+            ).sum()
 
         else:
+
             dead = 0
             slow = 0
 
@@ -1030,7 +1258,10 @@ def display_kpis(df, module_key):
 
         qty = numeric_series(
             df,
-            ["qty", "quantity"],
+            [
+                "qty",
+                "quantity",
+            ],
         )
 
         price = numeric_series(
@@ -1049,12 +1280,12 @@ def display_kpis(df, module_key):
         )
 
         c2.metric(
-            "Total Planned Quantity",
+            "Planned Quantity",
             f"{qty.sum():,.0f}",
         )
 
         c3.metric(
-            "Total Planned Order Value",
+            "Planned Order Value",
             f"{price.sum():,.2f}",
         )
 
@@ -1067,21 +1298,28 @@ def display_kpis(df, module_key):
 
 
 # ============================================================
-# 10. CHARTS
+# 24. CHARTS
 # ============================================================
 
 def display_charts(df, module_key):
 
     if df.empty:
+
         return
 
-    st.markdown("### Analysis")
+    st.subheader(
+        "Data Analysis"
+    )
 
     if module_key == "tracking_wo":
 
-        plant_col = find_column(
+        site_col = find_column(
             df,
-            ["woSite", "site", "plant"],
+            [
+                "woSite",
+                "site",
+                "plant",
+            ],
         )
 
         status_col = find_column(
@@ -1091,26 +1329,32 @@ def display_charts(df, module_key):
 
         c1, c2 = st.columns(2)
 
-        if plant_col:
+        if site_col:
 
             with c1:
 
-                st.subheader("WO Records by Site")
+                st.markdown(
+                    "**Work Orders by Site**"
+                )
 
                 chart_data = (
-                    df[plant_col]
+                    df[site_col]
                     .fillna("Unknown")
                     .value_counts()
                     .head(15)
                 )
 
-                st.bar_chart(chart_data)
+                st.bar_chart(
+                    chart_data
+                )
 
         if status_col:
 
             with c2:
 
-                st.subheader("System Status")
+                st.markdown(
+                    "**System Status Distribution**"
+                )
 
                 chart_data = (
                     df[status_col]
@@ -1119,13 +1363,18 @@ def display_charts(df, module_key):
                     .head(15)
                 )
 
-                st.bar_chart(chart_data)
+                st.bar_chart(
+                    chart_data
+                )
 
     elif module_key == "material_overview":
 
         plant_col = find_column(
             df,
-            ["plant", "plantName"],
+            [
+                "plant",
+                "plantName",
+            ],
         )
 
         fasd_col = find_column(
@@ -1139,7 +1388,9 @@ def display_charts(df, module_key):
 
             with c1:
 
-                st.subheader("Materials by Plant")
+                st.markdown(
+                    "**Materials by Plant**"
+                )
 
                 chart_data = (
                     df[plant_col]
@@ -1148,13 +1399,17 @@ def display_charts(df, module_key):
                     .head(15)
                 )
 
-                st.bar_chart(chart_data)
+                st.bar_chart(
+                    chart_data
+                )
 
         if fasd_col:
 
             with c2:
 
-                st.subheader("FASD Distribution")
+                st.markdown(
+                    "**FASD Distribution**"
+                )
 
                 chart_data = (
                     df[fasd_col]
@@ -1162,7 +1417,9 @@ def display_charts(df, module_key):
                     .value_counts()
                 )
 
-                st.bar_chart(chart_data)
+                st.bar_chart(
+                    chart_data
+                )
 
     elif module_key == "mrp_review":
 
@@ -1173,7 +1430,9 @@ def display_charts(df, module_key):
 
         if recommendation_col:
 
-            st.subheader("MRP Recommendations")
+            st.markdown(
+                "**MRP Recommendations**"
+            )
 
             chart_data = (
                 df[recommendation_col]
@@ -1182,11 +1441,13 @@ def display_charts(df, module_key):
                 .head(15)
             )
 
-            st.bar_chart(chart_data)
+            st.bar_chart(
+                chart_data
+            )
 
 
 # ============================================================
-# 11. EXCEL AND CSV EXPORT
+# 25. EXCEL EXPORT
 # ============================================================
 
 def dataframe_to_excel(df):
@@ -1198,8 +1459,6 @@ def dataframe_to_excel(df):
         engine="openpyxl",
     ) as writer:
 
-        # Excel worksheet maximum: 1,048,576 rows.
-        # Reserve one row for column headers.
         max_rows = 1048575
 
         if df.empty:
@@ -1213,32 +1472,41 @@ def dataframe_to_excel(df):
         else:
 
             for index, start in enumerate(
-                range(0, len(df), max_rows)
+                range(
+                    0,
+                    len(df),
+                    max_rows,
+                )
             ):
 
                 chunk = df.iloc[
                     start:start + max_rows
                 ]
 
-                sheet_name = (
-                    f"Data_{index + 1}"
-                )
-
                 chunk.to_excel(
                     writer,
-                    sheet_name=sheet_name,
+                    sheet_name=(
+                        f"Data_{index + 1}"
+                    ),
                     index=False,
                 )
 
     return output.getvalue()
 
 
+# ============================================================
+# 26. EXPORT BUTTONS
+# ============================================================
+
 def display_export(df, module_key):
 
     if df.empty:
+
         return
 
-    st.markdown("### Export")
+    st.subheader(
+        "Export Data"
+    )
 
     c1, c2 = st.columns(2)
 
@@ -1251,7 +1519,9 @@ def display_export(df, module_key):
         st.download_button(
             "Download CSV",
             data=csv_data,
-            file_name=f"{module_key}.csv",
+            file_name=(
+                f"{module_key}.csv"
+            ),
             mime="text/csv",
             use_container_width=True,
         )
@@ -1260,17 +1530,21 @@ def display_export(df, module_key):
 
         if st.button(
             "Prepare Excel Export",
-            key=f"prepare_{module_key}",
+            key=(
+                f"prepare_excel_{module_key}"
+            ),
             use_container_width=True,
         ):
 
             with st.spinner(
-                "Generating Excel file..."
+                "Preparing Excel file..."
             ):
 
                 st.session_state[
                     f"excel_{module_key}"
-                ] = dataframe_to_excel(df)
+                ] = dataframe_to_excel(
+                    df
+                )
 
         excel_data = st.session_state.get(
             f"excel_{module_key}"
@@ -1281,7 +1555,9 @@ def display_export(df, module_key):
             st.download_button(
                 "Download Excel",
                 data=excel_data,
-                file_name=f"{module_key}.xlsx",
+                file_name=(
+                    f"{module_key}.xlsx"
+                ),
                 mime=(
                     "application/vnd.openxmlformats-"
                     "officedocument.spreadsheetml.sheet"
@@ -1291,16 +1567,12 @@ def display_export(df, module_key):
 
 
 # ============================================================
-# 12. DATA REFRESH
+# 27. REFRESH API DATA
 # ============================================================
 
 def refresh_module(
     module_name,
-    page_size,
-    pagination_mode,
-    page_start,
-    page_field,
-    size_field,
+    batch_size,
 ):
 
     config = MODULES[module_name]
@@ -1310,8 +1582,8 @@ def refresh_module(
     if not config["endpoint"]:
 
         st.warning(
-            f"The API endpoint for {module_name} "
-            "has not been configured."
+            f"{module_name} API endpoint "
+            "is not configured."
         )
 
         return
@@ -1329,7 +1601,9 @@ def refresh_module(
                 1.0,
             )
 
-            progress.progress(ratio)
+            progress.progress(
+                ratio
+            )
 
             status.info(
                 f"Retrieved {current:,} "
@@ -1350,11 +1624,7 @@ def refresh_module(
 
             records = fetch_all_records(
                 module_config=config,
-                page_size=page_size,
-                pagination_mode=pagination_mode,
-                page_start=page_start,
-                page_field=page_field,
-                size_field=size_field,
+                batch_size=batch_size,
                 progress_callback=update_progress,
             )
 
@@ -1367,7 +1637,7 @@ def refresh_module(
         progress.progress(1.0)
 
         status.success(
-            f"{module_name} refreshed successfully. "
+            f"{module_name} synchronized. "
             f"{saved:,} records saved."
         )
 
@@ -1387,73 +1657,56 @@ def refresh_module(
         )
 
         logger.exception(
-            "Failed to refresh %s",
+            "Refresh failed for %s",
             module_name,
         )
 
 
 # ============================================================
-# 13. SIDEBAR
+# 28. SIDEBAR
 # ============================================================
 
 def display_sidebar():
 
     st.sidebar.title(
-        "⚙️ Configuration"
+        "⚙️ Dashboard Settings"
     )
 
     st.sidebar.markdown(
-        "**Data Source:** Remote REST API"
+        "**Source:** REST API"
     )
 
     st.sidebar.markdown(
-        f"**Country:** {COUNTRY}"
+        f"**Country:** {API_COUNTRY}"
     )
 
     st.sidebar.divider()
 
     st.sidebar.subheader(
-        "API Pagination"
+        "API Synchronization"
     )
 
-    pagination_mode = st.sidebar.selectbox(
-        "Pagination mode",
-        ["page", "offset", "none"],
-        index=0,
-    )
-
-    page_size = st.sidebar.selectbox(
-        "Records per request",
-        [25, 50, 100, 250, 500],
+    batch_size = st.sidebar.selectbox(
+        "Records per API request",
+        [
+            25,
+            50,
+            100,
+            250,
+            500,
+        ],
         index=2,
     )
 
-    page_start = st.sidebar.number_input(
-        "Starting page",
-        min_value=0,
-        max_value=1,
-        value=0,
-    )
-
-    page_field = st.sidebar.text_input(
-        "Page parameter",
-        value="page",
-    )
-
-    size_field = st.sidebar.text_input(
-        "Page size parameter",
-        value="size",
-    )
-
     st.sidebar.caption(
-        "Match these settings to the actual API "
-        "request payload."
+        "Start with 100 records per request. "
+        "Increase after confirming API performance."
     )
 
     st.sidebar.divider()
 
     st.sidebar.subheader(
-        "Database Status"
+        "PostgreSQL Database"
     )
 
     try:
@@ -1481,32 +1734,107 @@ def display_sidebar():
     except Exception as error:
 
         st.sidebar.error(
-            f"Database unavailable: {error}"
+            f"Database error: {error}"
         )
 
-    return {
-        "page_size": page_size,
-        "pagination_mode": pagination_mode,
-        "page_start": page_start,
-        "page_field": page_field,
-        "size_field": size_field,
-    }
+    return batch_size
 
 
 # ============================================================
-# 14. MODULE PAGE
+# 29. ADVANCED API CONFIGURATION
+# ============================================================
+
+def display_api_configuration():
+
+    with st.sidebar.expander(
+        "Advanced API Configuration",
+        expanded=False,
+    ):
+
+        st.caption(
+            "Paste the exact JSON payload from "
+            "Developer Tools > Network > Payload."
+        )
+
+        for name, config in MODULES.items():
+
+            key = config["key"]
+
+            endpoint = st.text_input(
+                f"{name} Endpoint",
+                value=config["endpoint"],
+                key=f"endpoint_{key}",
+            )
+
+            config["endpoint"] = endpoint
+
+            method = st.selectbox(
+                f"{name} Method",
+                [
+                    "POST",
+                    "GET",
+                ],
+                index=(
+                    0
+                    if config["method"] == "POST"
+                    else 1
+                ),
+                key=f"method_{key}",
+            )
+
+            config["method"] = method
+
+            payload_text = st.text_area(
+                f"{name} Payload",
+                value=json.dumps(
+                    config["payload"],
+                    indent=2,
+                ),
+                key=f"payload_{key}",
+                height=180,
+            )
+
+            try:
+
+                parsed = json.loads(
+                    payload_text
+                )
+
+                if not isinstance(
+                    parsed,
+                    dict,
+                ):
+
+                    raise ValueError(
+                        "Payload must be a JSON object."
+                    )
+
+                config["payload"] = parsed
+
+            except Exception as error:
+
+                st.warning(
+                    f"Invalid payload for {name}: "
+                    f"{error}"
+                )
+
+
+# ============================================================
+# 30. MODULE DISPLAY
 # ============================================================
 
 def display_module(
     module_name,
-    settings,
+    batch_size,
 ):
 
     config = MODULES[module_name]
 
     module_key = config["key"]
 
-    st.header(module_name)
+    st.header(
+        module_name
+    )
 
     c1, c2 = st.columns(
         [1, 4]
@@ -1522,31 +1850,34 @@ def display_module(
 
             refresh_module(
                 module_name=module_name,
-                **settings,
+                batch_size=batch_size,
             )
 
     with c2:
 
         st.caption(
             "Data is loaded from PostgreSQL. "
-            "Use Refresh Data to synchronize with the API."
+            "Refresh only when synchronization "
+            "with the source API is required."
         )
 
     if not config["endpoint"]:
 
         st.info(
-            "The endpoint for this module "
-            "must be configured before API refresh."
+            "Configure the API endpoint "
+            "to enable synchronization."
         )
 
     try:
 
-        df = load_records(module_key)
+        df = load_records(
+            module_key
+        )
 
     except Exception as error:
 
         st.error(
-            f"Could not load stored data: {error}"
+            f"Unable to load data: {error}"
         )
 
         return
@@ -1554,12 +1885,15 @@ def display_module(
     if df.empty:
 
         st.warning(
-            "No data available for this module."
+            "No records available. "
+            "Use Refresh Data to import records."
         )
 
         return
 
-    df = clean_dataframe(df)
+    df = clean_dataframe(
+        df
+    )
 
     filtered_df = apply_filters(
         df,
@@ -1587,7 +1921,7 @@ def display_module(
     )
 
     st.caption(
-        f"Showing {len(filtered_df):,} "
+        f"Displaying {len(filtered_df):,} "
         f"of {len(df):,} stored records"
     )
 
@@ -1598,6 +1932,8 @@ def display_module(
         height=550,
     )
 
+    st.divider()
+
     display_export(
         filtered_df,
         module_key,
@@ -1605,77 +1941,7 @@ def display_module(
 
 
 # ============================================================
-# 15. API PAYLOAD CONFIGURATION
-# ============================================================
-
-def display_api_configuration():
-
-    with st.sidebar.expander(
-        "Advanced API Configuration",
-        expanded=False,
-    ):
-
-        st.caption(
-            "Use the JSON body from the browser's "
-            "Network > Payload tab."
-        )
-
-        for name, config in MODULES.items():
-
-            key = config["key"]
-
-            endpoint = st.text_input(
-                f"{name} endpoint",
-                value=config["endpoint"],
-                key=f"endpoint_{key}",
-            )
-
-            config["endpoint"] = endpoint
-
-            method = st.selectbox(
-                f"{name} method",
-                ["POST", "GET"],
-                index=(
-                    0 if config["method"] == "POST"
-                    else 1
-                ),
-                key=f"method_{key}",
-            )
-
-            config["method"] = method
-
-            payload_text = st.text_area(
-                f"{name} JSON payload",
-                value=json.dumps(
-                    config["payload"],
-                    indent=2,
-                ),
-                key=f"payload_{key}",
-                height=100,
-            )
-
-            try:
-
-                parsed = json.loads(
-                    payload_text
-                )
-
-                if not isinstance(parsed, dict):
-                    raise ValueError(
-                        "Payload must be a JSON object."
-                    )
-
-                config["payload"] = parsed
-
-            except Exception as error:
-
-                st.warning(
-                    f"Invalid payload for {name}: {error}"
-                )
-
-
-# ============================================================
-# 16. MAIN APPLICATION
+# 31. MAIN APPLICATION
 # ============================================================
 
 def main():
@@ -1685,21 +1951,21 @@ def main():
     )
 
     st.caption(
-        "Work Orders | Material Overview | "
-        "MRP | Purchase Requisitions | Purchase Orders"
+        "Tracking WO | Material Overview | "
+        "MRP Review | Tracking PR | Tracking PO"
     )
 
     if not DATABASE_URL:
 
         st.error(
-            "DATABASE_URL is not configured. "
-            "Add a PostgreSQL connection string "
-            "to Streamlit secrets."
+            "DATABASE_URL is missing. "
+            "Configure PostgreSQL in "
+            "Streamlit Community Cloud secrets."
         )
 
         st.stop()
 
-    settings = display_sidebar()
+    batch_size = display_sidebar()
 
     display_api_configuration()
 
@@ -1715,10 +1981,15 @@ def main():
         with tab:
 
             display_module(
-                module_name,
-                settings,
+                module_name=module_name,
+                batch_size=batch_size,
             )
 
 
+# ============================================================
+# 32. APPLICATION ENTRY POINT
+# ============================================================
+
 if __name__ == "__main__":
+
     main()
