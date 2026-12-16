@@ -11,12 +11,16 @@ from datetime import datetime, timezone
 # ============================================================
 
 st.set_page_config(
-    page_title="Material & Work Order Overview",
-    page_icon="📊",
+    page_title="Tracking WO Overview",
+    page_icon="🛠️",
     layout="wide"
 )
 
-st.title("Material & Work Order Overview")
+st.title("🛠️ Tracking Work Orders")
+
+st.caption(
+    "SAP Work Order Tracking and Monitoring Dashboard"
+)
 
 
 # ============================================================
@@ -27,15 +31,11 @@ BASE_URL = (
     "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
 )
 
-FLOC_ENDPOINT = "/api/v1/material/floc-info"
+API_ENDPOINT = "/api/v1/wo/tracking-for-wo"
 
-WO_ENDPOINT = "/api/v1/wo/tracking-for-wo"
+API_URL = f"{BASE_URL}{API_ENDPOINT}"
 
-FLOC_API_URL = f"{BASE_URL}{FLOC_ENDPOINT}"
-
-WO_API_URL = f"{BASE_URL}{WO_ENDPOINT}"
-
-TIMEOUT = 60
+TIMEOUT = 120
 
 
 # ============================================================
@@ -46,7 +46,6 @@ def get_secret(name, default=""):
 
     try:
         return st.secrets.get(name, default)
-
     except Exception:
         return default
 
@@ -131,7 +130,7 @@ def get_entra_token(
     response = requests.post(
         token_url,
         data=payload,
-        timeout=TIMEOUT
+        timeout=30
     )
 
     if not response.ok:
@@ -162,7 +161,7 @@ def build_headers():
 
     headers = {
         "Accept": "application/json",
-        "User-Agent": "Streamlit-Material-WO/1.0"
+        "User-Agent": "Streamlit-Tracking-WO/1.0"
     }
 
     if AUTH_METHOD == "bearer":
@@ -195,7 +194,7 @@ def build_headers():
         if not API_KEY:
 
             raise ValueError(
-                "Missing API_KEY."
+                "Missing API_KEY in Streamlit Secrets."
             )
 
         headers[API_KEY_HEADER] = API_KEY
@@ -205,7 +204,7 @@ def build_headers():
         if not SESSION_COOKIE:
 
             raise ValueError(
-                "Missing SESSION_COOKIE."
+                "Missing SESSION_COOKIE in Streamlit Secrets."
             )
 
         headers["Cookie"] = SESSION_COOKIE
@@ -224,15 +223,26 @@ def build_headers():
 
 
 # ============================================================
-# GENERIC API REQUEST
+# TRACKING WO API REQUEST
 # ============================================================
 
-def api_get(url, params=None):
+def get_tracking_wo(country="Angola"):
 
     headers = build_headers()
 
+    # IMPORTANT:
+    # Do not send page or size parameters.
+    # These parameters were not confirmed by the API.
+    #
+    # The browser screenshot showed the endpoint
+    # returning HTTP 200.
+
+    params = {
+        "country": country
+    }
+
     response = requests.get(
-        url,
+        API_URL,
         headers=headers,
         params=params,
         timeout=TIMEOUT,
@@ -244,15 +254,15 @@ def api_get(url, params=None):
     if status == 401:
 
         raise PermissionError(
-            "HTTP 401: Unauthorized. "
-            "Check authentication credentials."
+            "HTTP 401 - Unauthorized. "
+            "Check your authentication token."
         )
 
     if status == 403:
 
         raise PermissionError(
-            "HTTP 403: Forbidden. "
-            "Check API permissions or network restrictions."
+            "HTTP 403 - Forbidden. "
+            "Check API permissions and network access."
         )
 
     if status in [301, 302, 303, 307, 308]:
@@ -265,19 +275,22 @@ def api_get(url, params=None):
     if status == 404:
 
         raise RuntimeError(
-            "HTTP 404: API endpoint not found."
+            "HTTP 404 - Tracking WO endpoint not found."
         )
 
     if status == 429:
 
         raise RuntimeError(
-            "HTTP 429: API rate limit exceeded."
+            "HTTP 429 - Too many requests."
         )
 
     if status >= 500:
 
         raise RuntimeError(
-            f"API server error: HTTP {status}"
+            f"Tracking WO API server error: HTTP {status}. "
+            "The backend rejected or failed to process "
+            "the request. Verify the endpoint parameters "
+            "and server availability."
         )
 
     response.raise_for_status()
@@ -290,28 +303,28 @@ def api_get(url, params=None):
     if "json" not in content_type:
 
         raise ValueError(
-            "The API did not return JSON."
+            "The API did not return JSON. "
+            "It may have returned an authentication page."
         )
 
     return response.json()
 
 
 # ============================================================
-# JSON NORMALIZATION
+# JSON RECORD EXTRACTION
 # ============================================================
 
 def find_records(data):
 
     if isinstance(data, list):
 
-        if all(
-            isinstance(item, dict)
+        records = [
+            item
             for item in data
-        ):
+            if isinstance(item, dict)
+        ]
 
-            return data
-
-        return []
+        return records
 
     if isinstance(data, dict):
 
@@ -322,9 +335,6 @@ def find_records(data):
             "content",
             "records",
             "rows",
-            "functionalLocations",
-            "flocInfo",
-            "locations",
             "workOrders",
             "trackingWO",
             "trackingWo"
@@ -341,40 +351,121 @@ def find_records(data):
                 if records:
                     return records
 
+        # Detect a direct Work Order record.
+
+        record_fields = {
+            "woNumber",
+            "woNo",
+            "workOrderNumber",
+            "woDescription",
+            "woItem",
+            "orderNumber"
+        }
+
+        if record_fields.intersection(
+            data.keys()
+        ):
+
+            return [data]
+
         for value in data.values():
 
-            if isinstance(value, (dict, list)):
+            if isinstance(value, (list, dict)):
 
                 records = find_records(value)
 
                 if records:
                     return records
 
-        return [data]
-
     return []
 
 
-def normalize_json(data):
+# ============================================================
+# NORMALIZE TRACKING WO DATA
+# ============================================================
+
+def normalize_wo_data(data):
 
     records = find_records(data)
 
     if not records:
         return pd.DataFrame()
 
-    return pd.json_normalize(records)
+    df = pd.json_normalize(records)
 
+    mapping = {
 
-# ============================================================
-# COLUMN STANDARDIZATION
-# ============================================================
+        # WO NUMBER
+        "woNumber": "WO Number",
+        "woNo": "WO Number",
+        "workOrderNumber": "WO Number",
+        "workOrderNo": "WO Number",
+        "orderNumber": "WO Number",
 
-def standardize_columns(df, mapping):
+        # WO ITEM
+        "woItem": "WO Item",
+        "operationNumber": "WO Item",
+        "operation": "WO Item",
 
-    if df.empty:
-        return df
+        # DESCRIPTION
+        "woDescription": "WO Description",
+        "workOrderDescription": "WO Description",
+        "description": "WO Description",
 
-    df = df.copy()
+        # SITE
+        "woSite": "WO Site",
+        "site": "WO Site",
+        "plant": "WO Site",
+
+        # PRIORITY
+        "priority": "Priority",
+        "woPriority": "Priority",
+
+        # TYPE
+        "woType": "WO Type",
+        "workOrderType": "WO Type",
+        "orderType": "WO Type",
+
+        # SYSTEM STATUS
+        "systemStatus": "System Status",
+
+        # USER STATUS
+        "userStatus": "User Status",
+
+        # SCE
+        "sce": "SCE",
+        "isSce": "SCE",
+
+        # WORK CENTER
+        "mainWorkCenter": "Main Work Center",
+        "workCenter": "Main Work Center",
+
+        # FLOC
+        "floc": "FLOC",
+        "functionalLocation": "FLOC",
+        "flocLabel": "FLOC",
+
+        # TAG
+        "tag": "TAG",
+        "equipmentTag": "TAG",
+
+        # REVISION
+        "revisionCode": "Revision Code",
+        "revision": "Revision Code",
+
+        # WBS
+        "wbsCode": "WBS Code",
+        "wbsElement": "WBS Code",
+
+        # PLANNER GROUP
+        "plannerGroup": "PlannerGrp",
+        "plannerGrp": "PlannerGrp",
+
+        # CREATION DATE
+        "woCreatorDate": "WO Creator Date",
+        "creationDate": "WO Creator Date",
+        "createdAt": "WO Creator Date"
+    }
 
     normalized_mapping = {
         str(key).lower().replace(
@@ -384,7 +475,6 @@ def standardize_columns(df, mapping):
         ).replace(
             "-", ""
         ): value
-
         for key, value in mapping.items()
     }
 
@@ -408,237 +498,49 @@ def standardize_columns(df, mapping):
 
     df = df.rename(columns=rename)
 
-    # Avoid duplicate columns caused by aliases.
     df = df.loc[
         :,
         ~df.columns.duplicated()
     ]
 
-    return df
+    # Preserve SAP identifiers as strings.
 
+    for column in [
+        "WO Number",
+        "WO Item",
+        "FLOC",
+        "TAG",
+        "WBS Code"
+    ]:
 
-# ============================================================
-# FUNCTIONAL LOCATION DATA
-# ============================================================
+        if column in df.columns:
 
-def get_floc_data(material_number, country):
+            df[column] = (
+                df[column]
+                .astype("string")
+                .str.replace(
+                    r"\.0$",
+                    "",
+                    regex=True
+                )
+            )
 
-    params = {
-        "materialNumber": str(material_number).strip(),
-        "country": country
-    }
+    # Derive site from FLOC if necessary.
 
-    return api_get(
-        FLOC_API_URL,
-        params
-    )
+    if (
+        "WO Site" not in df.columns
+        and "FLOC" in df.columns
+    ):
 
-
-def normalize_floc_data(data):
-
-    df = normalize_json(data)
-
-    mapping = {
-        "flocLabel": "FLOCLabel",
-        "floc_label": "FLOCLabel",
-        "flocCriticality": "FLOCCriticality",
-        "floc_criticality": "FLOCCriticality"
-    }
-
-    df = standardize_columns(
-        df,
-        mapping
-    )
-
-    if "FLOCLabel" in df.columns:
-
-        df["FLOCLabel"] = (
-            df["FLOCLabel"]
+        df["WO Site"] = (
+            df["FLOC"]
             .fillna("")
             .astype(str)
-        )
-
-        df["Site"] = (
-            df["FLOCLabel"]
             .str.split("/")
             .str[0]
             .str.upper()
             .str.strip()
         )
-
-    if "FLOCCriticality" in df.columns:
-
-        df["FLOCCriticality"] = (
-            df["FLOCCriticality"]
-            .fillna("Not specified")
-            .astype(str)
-        )
-
-    return df
-
-
-# ============================================================
-# TRACKING WO DATA
-# ============================================================
-
-def get_wo_data(
-    country,
-    page=0,
-    page_size=100,
-    use_pagination=False
-):
-
-    params = {
-        "country": country
-    }
-
-    # Pagination parameters are optional because the
-    # screenshot does not confirm their API names.
-    #
-    # Enable only if supported by the backend.
-
-    if use_pagination:
-
-        params.update({
-            "page": page,
-            "size": page_size
-        })
-
-    return api_get(
-        WO_API_URL,
-        params
-    )
-
-
-def normalize_wo_data(data):
-
-    df = normalize_json(data)
-
-    mapping = {
-
-        # Work Order Number
-        "woNumber": "WO Number",
-        "woNo": "WO Number",
-        "workOrder": "WO Number",
-        "workOrderNumber": "WO Number",
-        "workOrderNo": "WO Number",
-        "orderNumber": "WO Number",
-
-        # Work Order Item
-        "woItem": "WO Item",
-        "operationNumber": "WO Item",
-        "operation": "WO Item",
-
-        # Description
-        "woDescription": "WO Description",
-        "workOrderDescription": "WO Description",
-        "description": "WO Description",
-
-        # Site
-        "woSite": "WO Site",
-        "site": "WO Site",
-        "plant": "WO Site",
-
-        # Priority
-        "priority": "Priority",
-        "woPriority": "Priority",
-
-        # WO Type
-        "woType": "WO Type",
-        "workOrderType": "WO Type",
-        "orderType": "WO Type",
-
-        # System Status
-        "systemStatus": "System Status",
-        "system_status": "System Status",
-
-        # User Status
-        "userStatus": "User Status",
-        "user_status": "User Status",
-
-        # SCE
-        "sce": "SCE",
-        "isSce": "SCE",
-
-        # Main Work Center
-        "mainWorkCenter": "Main Work Center",
-        "workCenter": "Main Work Center",
-
-        # Functional Location
-        "floc": "FLOC",
-        "functionalLocation": "FLOC",
-        "functionalLocationLabel": "FLOC",
-        "flocLabel": "FLOC",
-
-        # Equipment TAG
-        "tag": "TAG",
-        "equipmentTag": "TAG",
-
-        # Revision Code
-        "revisionCode": "Revision Code",
-        "revision": "Revision Code",
-
-        # WBS
-        "wbsCode": "WBS Code",
-        "wbs": "WBS Code",
-        "wbsElement": "WBS Code",
-
-        # Planner Group
-        "plannerGrp": "PlannerGrp",
-        "plannerGroup": "PlannerGrp",
-
-        # Creator Date
-        "woCreatorDate": "WO Creator Date",
-        "creationDate": "WO Creator Date",
-        "createdDate": "WO Creator Date",
-        "createdAt": "WO Creator Date"
-    }
-
-    df = standardize_columns(
-        df,
-        mapping
-    )
-
-    if df.empty:
-        return df
-
-    if "WO Number" in df.columns:
-
-        df["WO Number"] = (
-            df["WO Number"]
-            .astype("string")
-            .str.replace(
-                r"\.0$",
-                "",
-                regex=True
-            )
-        )
-
-    if "WO Item" in df.columns:
-
-        df["WO Item"] = (
-            df["WO Item"]
-            .astype("string")
-            .str.replace(
-                r"\.0$",
-                "",
-                regex=True
-            )
-        )
-
-    if "WO Site" not in df.columns:
-
-        if "FLOC" in df.columns:
-
-            df["WO Site"] = (
-                df["FLOC"]
-                .fillna("")
-                .astype(str)
-                .str.split("/")
-                .str[0]
-                .str.upper()
-                .str.strip()
-            )
 
     preferred_columns = [
         "WO Number",
@@ -680,7 +582,7 @@ def normalize_wo_data(data):
 # EXCEL EXPORT
 # ============================================================
 
-def export_to_excel(df, sheet_name="Data"):
+def export_to_excel(df):
 
     output = BytesIO()
 
@@ -692,11 +594,11 @@ def export_to_excel(df, sheet_name="Data"):
         df.to_excel(
             writer,
             index=False,
-            sheet_name=sheet_name
+            sheet_name="Tracking WO"
         )
 
         worksheet = writer.sheets[
-            sheet_name
+            "Tracking WO"
         ]
 
         worksheet.freeze_panes = "A2"
@@ -732,25 +634,13 @@ def export_to_excel(df, sheet_name="Data"):
 
 defaults = {
 
-    "floc_data": None,
-
     "wo_data": None,
-
-    "last_material": None,
-
-    "last_country": None,
-
-    "floc_refresh": None,
 
     "wo_refresh": None,
 
     "wo_country": None,
 
-    "wo_page": 0,
-
-    "wo_page_size": 100,
-
-    "wo_pagination": False
+    "current_page": 1
 }
 
 for key, value in defaults.items():
@@ -776,915 +666,541 @@ with st.sidebar:
 
     st.divider()
 
-    st.subheader("API Endpoints")
-
-    st.caption("Functional Location")
+    st.subheader("API Endpoint")
 
     st.code(
-        FLOC_ENDPOINT
-    )
-
-    st.caption("Tracking Work Orders")
-
-    st.code(
-        WO_ENDPOINT
+        API_ENDPOINT
     )
 
     st.divider()
 
     st.subheader("Connection Status")
 
-    if st.session_state["floc_refresh"]:
-
-        st.success(
-            "Functional Location API: Connected"
-        )
-
-        st.caption(
-            st.session_state["floc_refresh"]
-        )
-
     if st.session_state["wo_refresh"]:
 
         st.success(
-            "Tracking WO API: Connected"
+            "Last API request successful"
         )
 
         st.caption(
             st.session_state["wo_refresh"]
         )
 
+    else:
+
+        st.info(
+            "No data retrieved yet."
+        )
+
     st.divider()
 
     if st.button(
-        "Clear All Retrieved Data",
+        "Clear Retrieved Data",
         use_container_width=True
     ):
 
-        for key, value in defaults.items():
+        st.session_state["wo_data"] = None
 
-            st.session_state[key] = value
+        st.session_state["wo_refresh"] = None
+
+        st.session_state["wo_country"] = None
+
+        st.session_state["current_page"] = 1
 
         st.rerun()
 
 
 # ============================================================
-# MAIN TABS
+# TRACKING WO PARAMETERS
 # ============================================================
 
-tab_floc, tab_wo = st.tabs([
+st.subheader(
+    "Retrieve Tracking WO Data"
+)
 
-    "📍 Material Functional Location",
+col1, col2 = st.columns([2, 1])
 
-    "🛠️ Tracking WO"
+with col1:
 
-])
-
-
-# ============================================================
-# TAB 1 - MATERIAL FUNCTIONAL LOCATION
-# ============================================================
-
-with tab_floc:
-
-    st.header(
-        "Material Functional Location Overview"
+    country = st.selectbox(
+        "Country",
+        ["Angola"],
+        index=0
     )
 
-    col1, col2 = st.columns([2, 1])
+with col2:
 
-    with col1:
-
-        material_number = st.text_input(
-            "Material Number",
-            value="1300019",
-            placeholder="Enter SAP Material Number"
-        )
-
-    with col2:
-
-        country = st.selectbox(
-            "Country",
-            ["Angola"],
-            key="floc_country"
-        )
-
-    retrieve_floc = st.button(
-        "Retrieve Functional Locations",
-        type="primary",
-        key="retrieve_floc"
+    page_size = st.selectbox(
+        "Records per Page",
+        [25, 50, 100, 250, 500],
+        index=2
     )
 
-    if retrieve_floc:
+st.caption(
+    "Pagination is applied locally after retrieving "
+    "data from the API."
+)
 
-        material_number = (
-            material_number.strip()
-        )
+retrieve = st.button(
+    "Retrieve Tracking WO",
+    type="primary",
+    use_container_width=True
+)
 
-        if not material_number:
+
+# ============================================================
+# EXECUTE API REQUEST
+# ============================================================
+
+if retrieve:
+
+    try:
+
+        with st.spinner(
+            "Retrieving Tracking WO information..."
+        ):
+
+            response_data = get_tracking_wo(
+                country=country
+            )
+
+            df = normalize_wo_data(
+                response_data
+            )
+
+        if df.empty:
+
+            st.session_state["wo_data"] = None
 
             st.warning(
-                "Please enter a material number."
+                "The API returned no Work Order records."
             )
+
+            with st.expander(
+                "Inspect JSON Structure"
+            ):
+
+                st.json(response_data)
 
         else:
 
-            try:
+            st.session_state["wo_data"] = df
 
-                with st.spinner(
-                    "Retrieving functional locations..."
-                ):
+            st.session_state["wo_country"] = country
 
-                    response_data = get_floc_data(
-                        material_number,
-                        country
-                    )
-
-                    df = normalize_floc_data(
-                        response_data
-                    )
-
-                if df.empty:
-
-                    st.session_state[
-                        "floc_data"
-                    ] = None
-
-                    st.warning(
-                        "No functional-location records found."
-                    )
-
-                    with st.expander(
-                        "Inspect JSON Response"
-                    ):
-
-                        st.json(response_data)
-
-                else:
-
-                    st.session_state[
-                        "floc_data"
-                    ] = df
-
-                    st.session_state[
-                        "last_material"
-                    ] = material_number
-
-                    st.session_state[
-                        "last_country"
-                    ] = country
-
-                    st.session_state[
-                        "floc_refresh"
-                    ] = datetime.now(
-                        timezone.utc
-                    ).strftime(
-                        "%Y-%m-%d %H:%M:%S UTC"
-                    )
-
-                    st.success(
-                        f"Retrieved {len(df):,} "
-                        "functional locations."
-                    )
-
-            except Exception as error:
-
-                st.error(
-                    f"Functional Location API Error: {error}"
-                )
-
-    # --------------------------------------------------------
-    # DISPLAY FLOC DATA
-    # --------------------------------------------------------
-
-    if st.session_state["floc_data"] is not None:
-
-        df = st.session_state[
-            "floc_data"
-        ].copy()
-
-        st.divider()
-
-        st.subheader(
-            "Functional Location Information"
-        )
-
-        st.caption(
-            f"Material: "
-            f"{st.session_state['last_material']} | "
-            f"Country: "
-            f"{st.session_state['last_country']}"
-        )
-
-        col1, col2 = st.columns(2)
-
-        if "Site" in df.columns:
-
-            with col1:
-
-                site_options = sorted(
-                    df["Site"]
-                    .dropna()
-                    .unique()
-                    .tolist()
-                )
-
-                selected_sites = st.multiselect(
-                    "Filter by Site",
-                    options=site_options,
-                    default=site_options,
-                    key="floc_site_filter"
-                )
-
-                df = df[
-                    df["Site"].isin(
-                        selected_sites
-                    )
-                ]
-
-        if "FLOCCriticality" in df.columns:
-
-            with col2:
-
-                criticality_options = sorted(
-                    df["FLOCCriticality"]
-                    .dropna()
-                    .unique()
-                    .tolist()
-                )
-
-                selected_criticalities = st.multiselect(
-                    "Filter by Criticality",
-                    options=criticality_options,
-                    default=criticality_options,
-                    key="floc_criticality_filter"
-                )
-
-                df = df[
-                    df["FLOCCriticality"].isin(
-                        selected_criticalities
-                    )
-                ]
-
-        kpi1, kpi2, kpi3 = st.columns(3)
-
-        with kpi1:
-
-            st.metric(
-                "Total Functional Locations",
-                len(df)
-            )
-
-        with kpi2:
-
-            total_sites = (
-                df["Site"].nunique()
-                if "Site" in df.columns
-                else 0
-            )
-
-            st.metric(
-                "Total Sites",
-                total_sites
-            )
-
-        with kpi3:
-
-            vital_count = (
-                df["FLOCCriticality"]
-                .astype(str)
-                .str.strip()
-                .str.lower()
-                .eq("vital")
-                .sum()
-
-                if "FLOCCriticality" in df.columns
-
-                else 0
-            )
-
-            st.metric(
-                "Vital Functional Locations",
-                int(vital_count)
-            )
-
-        st.subheader(
-            "Functional Location Details"
-        )
-
-        preferred_columns = [
-            "Site",
-            "FLOCLabel",
-            "FLOCCriticality"
-        ]
-
-        ordered_columns = [
-            column
-            for column in preferred_columns
-            if column in df.columns
-        ]
-
-        other_columns = [
-            column
-            for column in df.columns
-            if column not in ordered_columns
-        ]
-
-        df = df[
-            ordered_columns + other_columns
-        ]
-
-        st.dataframe(
-            df,
-            use_container_width=True,
-            hide_index=True
-        )
-
-        if "Site" in df.columns and not df.empty:
-
-            st.subheader(
-                "Functional Locations by Site"
-            )
-
-            site_summary = (
-                df.groupby("Site")
-                .size()
-                .reset_index(
-                    name="Total FLOC"
-                )
-                .sort_values(
-                    "Total FLOC",
-                    ascending=False
-                )
-            )
-
-            st.bar_chart(
-                site_summary.set_index("Site")
-            )
-
-        st.divider()
-
-        excel_data = export_to_excel(
-            df,
-            "Functional Locations"
-        )
-
-        st.download_button(
-            "Download Functional Locations",
-            data=excel_data,
-            file_name=(
-                f"FLOC_"
-                f"{st.session_state['last_material']}.xlsx"
-            ),
-            mime=(
-                "application/vnd.openxmlformats-officedocument."
-                "spreadsheetml.sheet"
-            ),
-            use_container_width=True
-        )
-
-
-# ============================================================
-# TAB 2 - TRACKING WORK ORDERS
-# ============================================================
-
-with tab_wo:
-
-    st.header(
-        "Tracking Work Orders"
-    )
-
-    st.caption(
-        "Retrieve and analyze SAP Work Order information."
-    )
-
-    # --------------------------------------------------------
-    # API PARAMETERS
-    # --------------------------------------------------------
-
-    col1, col2, col3 = st.columns([2, 1, 1])
-
-    with col1:
-
-        wo_country = st.selectbox(
-            "Country",
-            ["Angola"],
-            key="wo_country_selection"
-        )
-
-    with col2:
-
-        page_size = st.selectbox(
-            "Items per Page",
-            [25, 50, 100, 250, 500],
-            index=2,
-            key="wo_page_size_selection"
-        )
-
-    with col3:
-
-        use_pagination = st.checkbox(
-            "API Pagination",
-            value=False,
-            help=(
-                "Enable only if the API supports "
-                "page and size parameters."
-            )
-        )
-
-    if use_pagination:
-
-        page_number = st.number_input(
-            "API Page Number (starting at 0)",
-            min_value=0,
-            value=0,
-            step=1
-        )
-
-    else:
-
-        page_number = 0
-
-    retrieve_wo = st.button(
-        "Retrieve Tracking WO",
-        type="primary",
-        key="retrieve_wo",
-        use_container_width=True
-    )
-
-    # --------------------------------------------------------
-    # EXECUTE TRACKING WO REQUEST
-    # --------------------------------------------------------
-
-    if retrieve_wo:
-
-        try:
-
-            with st.spinner(
-                "Connecting to Tracking WO API..."
-            ):
-
-                response_data = get_wo_data(
-                    country=wo_country,
-                    page=page_number,
-                    page_size=page_size,
-                    use_pagination=use_pagination
-                )
-
-                wo_df = normalize_wo_data(
-                    response_data
-                )
-
-            if wo_df.empty:
-
-                st.session_state[
-                    "wo_data"
-                ] = None
-
-                st.warning(
-                    "The API returned no Work Order records."
-                )
-
-                with st.expander(
-                    "Inspect JSON Response"
-                ):
-
-                    st.json(response_data)
-
-            else:
-
-                st.session_state[
-                    "wo_data"
-                ] = wo_df
-
-                st.session_state[
-                    "wo_country"
-                ] = wo_country
-
-                st.session_state[
-                    "wo_refresh"
-                ] = datetime.now(
+            st.session_state["wo_refresh"] = (
+                datetime.now(
                     timezone.utc
                 ).strftime(
                     "%Y-%m-%d %H:%M:%S UTC"
                 )
-
-                st.success(
-                    f"Successfully retrieved "
-                    f"{len(wo_df):,} Work Order records."
-                )
-
-        except PermissionError as error:
-
-            st.error(str(error))
-
-            st.warning(
-                "Check API authentication, permissions, "
-                "and corporate network access."
             )
 
-        except requests.exceptions.Timeout:
+            st.session_state["current_page"] = 1
 
-            st.error(
-                "Tracking WO API request timed out."
+            st.success(
+                f"Successfully retrieved "
+                f"{len(df):,} Work Order records."
             )
 
-        except requests.exceptions.ConnectionError:
+    except PermissionError as error:
 
-            st.error(
-                "Unable to connect to Tracking WO API."
-            )
+        st.error(str(error))
 
-        except Exception as error:
+    except requests.exceptions.Timeout:
 
-            st.error(
-                f"Tracking WO API Error: {error}"
-            )
-
-    # --------------------------------------------------------
-    # DISPLAY TRACKING WO DATA
-    # --------------------------------------------------------
-
-    if st.session_state["wo_data"] is not None:
-
-        wo_df = st.session_state[
-            "wo_data"
-        ].copy()
-
-        st.divider()
-
-        st.subheader(
-            "Work Order Overview"
+        st.error(
+            "The API request timed out. "
+            "The server may be processing a large dataset."
         )
 
-        st.caption(
-            f"Country: "
-            f"{st.session_state['wo_country']} | "
-            f"Last Refresh: "
-            f"{st.session_state['wo_refresh']}"
+    except requests.exceptions.ConnectionError:
+
+        st.error(
+            "Unable to connect to the Tracking WO API. "
+            "Check network access and corporate restrictions."
         )
 
-        # ====================================================
-        # SEARCH FILTER
-        # ====================================================
+    except Exception as error:
 
-        search_text = st.text_input(
-            "Search Work Orders",
-            placeholder=(
-                "Search WO Number, Description, "
-                "FLOC or TAG"
-            ),
-            key="wo_search"
+        st.error(
+            f"Tracking WO API Error: {error}"
         )
 
-        if search_text:
 
-            search_columns = [
-                col
-                for col in [
-                    "WO Number",
-                    "WO Description",
-                    "FLOC",
-                    "TAG"
-                ]
-                if col in wo_df.columns
+# ============================================================
+# DISPLAY TRACKING WO DATA
+# ============================================================
+
+if st.session_state["wo_data"] is not None:
+
+    df = st.session_state[
+        "wo_data"
+    ].copy()
+
+    st.divider()
+
+    st.subheader(
+        "Work Order Overview"
+    )
+
+    st.caption(
+        f"Country: {st.session_state['wo_country']} | "
+        f"Last Refresh: {st.session_state['wo_refresh']}"
+    )
+
+    # ========================================================
+    # SEARCH
+    # ========================================================
+
+    search_text = st.text_input(
+        "Search Work Orders",
+        placeholder=(
+            "Search WO Number, Description, "
+            "FLOC, TAG or WBS Code"
+        )
+    )
+
+    if search_text:
+
+        search_columns = [
+            col
+            for col in [
+                "WO Number",
+                "WO Description",
+                "FLOC",
+                "TAG",
+                "WBS Code"
             ]
+            if col in df.columns
+        ]
 
-            if search_columns:
+        if search_columns:
 
-                search_mask = pd.Series(
-                    False,
-                    index=wo_df.index
-                )
+            mask = pd.Series(
+                False,
+                index=df.index
+            )
 
-                for column in search_columns:
+            for column in search_columns:
 
-                    search_mask |= (
-                        wo_df[column]
-                        .astype(str)
-                        .str.contains(
-                            search_text,
-                            case=False,
-                            na=False,
-                            regex=False
-                        )
+                mask |= (
+                    df[column]
+                    .astype(str)
+                    .str.contains(
+                        search_text,
+                        case=False,
+                        na=False,
+                        regex=False
                     )
+                )
 
-                wo_df = wo_df[
-                    search_mask
-                ]
+            df = df[mask]
 
-        # ====================================================
-        # FILTERS
-        # ====================================================
+    # ========================================================
+    # FILTERS
+    # ========================================================
 
-        st.subheader(
-            "Filters"
-        )
+    st.subheader("Filters")
 
-        filter_col1, filter_col2, filter_col3 = (
-            st.columns(3)
-        )
+    filter_columns = st.columns(4)
 
-        # SITE FILTER
+    filter_config = [
+        ("WO Site", "Site"),
+        ("Priority", "Priority"),
+        ("WO Type", "WO Type"),
+        ("System Status", "System Status")
+    ]
 
-        if "WO Site" in wo_df.columns:
+    for index, (column, label) in enumerate(
+        filter_config
+    ):
 
-            with filter_col1:
+        if column in df.columns:
 
-                site_options = sorted(
-                    wo_df["WO Site"]
+            with filter_columns[index]:
+
+                options = sorted(
+                    df[column]
                     .dropna()
                     .astype(str)
                     .unique()
                     .tolist()
                 )
 
-                selected_sites = st.multiselect(
-                    "WO Site",
-                    options=site_options,
-                    default=site_options,
-                    key="wo_site_filter"
+                selected = st.multiselect(
+                    label,
+                    options=options,
+                    default=options,
+                    key=f"filter_{column}"
                 )
 
-                wo_df = wo_df[
-                    wo_df["WO Site"]
+                df = df[
+                    df[column]
                     .astype(str)
-                    .isin(selected_sites)
+                    .isin(selected)
                 ]
 
-        # PRIORITY FILTER
+    # ========================================================
+    # KPI CARDS
+    # ========================================================
 
-        if "Priority" in wo_df.columns:
+    st.divider()
 
-            with filter_col2:
+    kpi1, kpi2, kpi3, kpi4 = st.columns(4)
 
-                priority_options = sorted(
-                    wo_df["Priority"]
-                    .dropna()
-                    .astype(str)
-                    .unique()
-                    .tolist()
-                )
+    with kpi1:
 
-                selected_priorities = st.multiselect(
-                    "Priority",
-                    options=priority_options,
-                    default=priority_options,
-                    key="wo_priority_filter"
-                )
-
-                wo_df = wo_df[
-                    wo_df["Priority"]
-                    .astype(str)
-                    .isin(selected_priorities)
-                ]
-
-        # SYSTEM STATUS FILTER
-
-        if "System Status" in wo_df.columns:
-
-            with filter_col3:
-
-                status_options = sorted(
-                    wo_df["System Status"]
-                    .dropna()
-                    .astype(str)
-                    .unique()
-                    .tolist()
-                )
-
-                selected_statuses = st.multiselect(
-                    "System Status",
-                    options=status_options,
-                    default=status_options,
-                    key="wo_status_filter"
-                )
-
-                wo_df = wo_df[
-                    wo_df["System Status"]
-                    .astype(str)
-                    .isin(selected_statuses)
-                ]
-
-        # ====================================================
-        # KPI CARDS
-        # ====================================================
-
-        st.divider()
-
-        kpi1, kpi2, kpi3, kpi4 = st.columns(4)
-
-        with kpi1:
-
-            total_records = len(wo_df)
-
-            st.metric(
-                "Total WO Records",
-                f"{total_records:,}"
-            )
-
-        with kpi2:
-
-            unique_wo = (
-                wo_df["WO Number"].nunique()
-
-                if "WO Number" in wo_df.columns
-
-                else 0
-            )
-
-            st.metric(
-                "Unique Work Orders",
-                f"{unique_wo:,}"
-            )
-
-        with kpi3:
-
-            total_sites = (
-                wo_df["WO Site"].nunique()
-
-                if "WO Site" in wo_df.columns
-
-                else 0
-            )
-
-            st.metric(
-                "Total Sites",
-                total_sites
-            )
-
-        with kpi4:
-
-            total_floc = (
-                wo_df["FLOC"].nunique()
-
-                if "FLOC" in wo_df.columns
-
-                else 0
-            )
-
-            st.metric(
-                "Functional Locations",
-                f"{total_floc:,}"
-            )
-
-        # ====================================================
-        # WORK ORDER TABLE
-        # ====================================================
-
-        st.subheader(
-            "Tracking WO Details"
+        st.metric(
+            "Total WO Records",
+            f"{len(df):,}"
         )
 
-        st.dataframe(
-            wo_df,
-            use_container_width=True,
-            hide_index=True,
-            height=550
+    with kpi2:
+
+        unique_wo = (
+            df["WO Number"].nunique()
+            if "WO Number" in df.columns
+            else 0
         )
 
-        # ====================================================
-        # WO BY SITE
-        # ====================================================
+        st.metric(
+            "Unique Work Orders",
+            f"{unique_wo:,}"
+        )
 
-        if (
-            "WO Site" in wo_df.columns
-            and not wo_df.empty
+    with kpi3:
+
+        total_sites = (
+            df["WO Site"].nunique()
+            if "WO Site" in df.columns
+            else 0
+        )
+
+        st.metric(
+            "Total Sites",
+            total_sites
+        )
+
+    with kpi4:
+
+        total_floc = (
+            df["FLOC"].nunique()
+            if "FLOC" in df.columns
+            else 0
+        )
+
+        st.metric(
+            "Functional Locations",
+            f"{total_floc:,}"
+        )
+
+    # ========================================================
+    # CLIENT-SIDE PAGINATION
+    # ========================================================
+
+    st.divider()
+
+    st.subheader(
+        "Tracking WO Details"
+    )
+
+    total_records = len(df)
+
+    total_pages = max(
+        1,
+        (total_records + page_size - 1) // page_size
+    )
+
+    current_page = min(
+        st.session_state["current_page"],
+        total_pages
+    )
+
+    current_page = max(
+        1,
+        current_page
+    )
+
+    page_col1, page_col2, page_col3 = (
+        st.columns([1, 2, 1])
+    )
+
+    with page_col1:
+
+        if st.button(
+            "◀ Previous",
+            disabled=current_page <= 1
         ):
 
-            st.subheader(
-                "Work Orders by Site"
+            st.session_state["current_page"] = (
+                current_page - 1
             )
 
-            if "WO Number" in wo_df.columns:
+            st.rerun()
 
-                site_summary = (
-                    wo_df.groupby("WO Site")[
-                        "WO Number"
-                    ]
-                    .nunique()
-                    .reset_index(
-                        name="Total Work Orders"
-                    )
-                    .sort_values(
-                        "Total Work Orders",
-                        ascending=False
-                    )
-                )
+    with page_col2:
 
-            else:
+        st.markdown(
+            f"**Page {current_page:,} of "
+            f"{total_pages:,}**"
+        )
 
-                site_summary = (
-                    wo_df.groupby("WO Site")
-                    .size()
-                    .reset_index(
-                        name="Total Records"
-                    )
-                    .sort_values(
-                        "Total Records",
-                        ascending=False
-                    )
-                )
+    with page_col3:
 
-            st.bar_chart(
-                site_summary.set_index("WO Site")
-            )
-
-        # ====================================================
-        # WO BY PRIORITY
-        # ====================================================
-
-        if (
-            "Priority" in wo_df.columns
-            and not wo_df.empty
+        if st.button(
+            "Next ▶",
+            disabled=current_page >= total_pages
         ):
 
-            st.subheader(
-                "Work Orders by Priority"
+            st.session_state["current_page"] = (
+                current_page + 1
             )
 
-            priority_summary = (
-                wo_df.groupby("Priority")
-                .size()
+            st.rerun()
+
+    start_index = (
+        current_page - 1
+    ) * page_size
+
+    end_index = start_index + page_size
+
+    page_df = df.iloc[
+        start_index:end_index
+    ]
+
+    st.dataframe(
+        page_df,
+        use_container_width=True,
+        hide_index=True,
+        height=550
+    )
+
+    st.caption(
+        f"Displaying "
+        f"{start_index + 1 if total_records else 0:,} - "
+        f"{min(end_index, total_records):,} "
+        f"of {total_records:,} records"
+    )
+
+    # ========================================================
+    # WORK ORDERS BY SITE
+    # ========================================================
+
+    if (
+        "WO Site" in df.columns
+        and not df.empty
+    ):
+
+        st.subheader(
+            "Work Orders by Site"
+        )
+
+        if "WO Number" in df.columns:
+
+            site_summary = (
+                df.groupby("WO Site")[
+                    "WO Number"
+                ]
+                .nunique()
                 .reset_index(
-                    name="Total Records"
+                    name="Total Work Orders"
                 )
                 .sort_values(
-                    "Total Records",
+                    "Total Work Orders",
                     ascending=False
                 )
             )
 
-            st.bar_chart(
-                priority_summary.set_index(
-                    "Priority"
+        else:
+
+            site_summary = (
+                df.groupby("WO Site")
+                .size()
+                .reset_index(
+                    name="Total Records"
                 )
             )
 
-        # ====================================================
-        # EXCEL EXPORT
-        # ====================================================
-
-        st.divider()
-
-        excel_data = export_to_excel(
-            wo_df,
-            "Tracking WO"
+        st.bar_chart(
+            site_summary.set_index("WO Site")
         )
 
-        st.download_button(
-            label="Download Tracking WO",
-            data=excel_data,
-            file_name=(
-                "Tracking_WO_"
-                f"{datetime.now().strftime('%Y%m%d')}.xlsx"
-            ),
-            mime=(
-                "application/vnd.openxmlformats-officedocument."
-                "spreadsheetml.sheet"
-            ),
-            use_container_width=True
+    # ========================================================
+    # WORK ORDERS BY PRIORITY
+    # ========================================================
+
+    if (
+        "Priority" in df.columns
+        and not df.empty
+    ):
+
+        st.subheader(
+            "Work Orders by Priority"
         )
 
-        # ====================================================
-        # DATA INFORMATION
-        # ====================================================
-
-        with st.expander(
-            "Dataset Information"
-        ):
-
-            st.write(
-                "Total Records:",
-                len(wo_df)
+        priority_summary = (
+            df.groupby("Priority")
+            .size()
+            .reset_index(
+                name="Total Records"
             )
+        )
 
-            st.write(
-                "Total Columns:",
-                len(wo_df.columns)
+        st.bar_chart(
+            priority_summary.set_index(
+                "Priority"
             )
+        )
 
-            st.write(
-                "Available Columns:"
-            )
+    # ========================================================
+    # EXCEL EXPORT
+    # ========================================================
 
-            st.write(
-                wo_df.columns.tolist()
-            )
+    st.divider()
 
-            st.write(
-                "Column Data Types:"
-            )
+    st.subheader(
+        "Export Tracking WO Data"
+    )
 
-            st.dataframe(
-                pd.DataFrame({
-                    "Column": wo_df.columns,
-                    "Data Type": [
-                        str(dtype)
-                        for dtype in wo_df.dtypes
-                    ]
-                }),
-                hide_index=True,
-                use_container_width=True
-            )
+    excel_data = export_to_excel(df)
+
+    st.download_button(
+        label="Download Tracking WO Excel",
+        data=excel_data,
+        file_name=(
+            "Tracking_WO_"
+            f"{datetime.now().strftime('%Y%m%d')}.xlsx"
+        ),
+        mime=(
+            "application/vnd.openxmlformats-officedocument."
+            "spreadsheetml.sheet"
+        ),
+        use_container_width=True
+    )
+
+    # ========================================================
+    # DATASET INFORMATION
+    # ========================================================
+
+    with st.expander(
+        "Dataset Information"
+    ):
+
+        st.write(
+            "Total Records:",
+            len(df)
+        )
+
+        st.write(
+            "Total Columns:",
+            len(df.columns)
+        )
+
+        st.write(
+            "Available Columns:"
+        )
+
+        st.write(
+            df.columns.tolist()
+        )
