@@ -3,8 +3,8 @@ import pandas as pd
 import requests
 import json
 import re
+import hashlib
 import time
-import math
 
 from io import BytesIO
 from datetime import datetime, timezone
@@ -24,8 +24,8 @@ st.set_page_config(
 st.title("Material Stock and Price Overview")
 
 st.caption(
-    "Material availability, price valuation, "
-    "stock information and PostgreSQL integration"
+    "Material availability, stock valuation, material prices "
+    "and PostgreSQL database integration"
 )
 
 # ============================================================
@@ -40,21 +40,18 @@ AVAILABILITY_API = (
     f"{BASE_URL}/api/v1/material/availability-on-stock"
 )
 
-# Previously identified export endpoint.
-# Use only if authorized and supported by the API.
-AVAILABILITY_EXPORT_API = (
-    f"{BASE_URL}/api/v1/material/"
-    "availability-on-stock/export"
-)
-
 PRICE_API = (
     f"{BASE_URL}/api/v1/material/material-price"
+)
+
+FLOC_API = (
+    f"{BASE_URL}/api/v1/material/floc-info"
 )
 
 TIMEOUT = 60
 
 # ============================================================
-# 3. SECRETS
+# 3. STREAMLIT SECRETS
 # ============================================================
 
 def get_secret(name, default=""):
@@ -69,7 +66,6 @@ AUTH_METHOD = str(
 ).lower().strip()
 
 API_TOKEN = get_secret("API_TOKEN", "")
-
 API_KEY = get_secret("API_KEY", "")
 
 API_KEY_HEADER = get_secret(
@@ -79,11 +75,6 @@ API_KEY_HEADER = get_secret(
 
 SESSION_COOKIE = get_secret(
     "SESSION_COOKIE",
-    ""
-)
-
-DATABASE_URL = get_secret(
-    "DATABASE_URL",
     ""
 )
 
@@ -107,21 +98,62 @@ API_SCOPE = get_secret(
     ""
 )
 
-# Optional exact browser POST payload.
-# Configure this in Streamlit Secrets.
-AVAILABILITY_PAYLOAD = get_secret(
-    "AVAILABILITY_PAYLOAD",
-    ""
-)
-
-# Optional API query parameters.
-AVAILABILITY_PARAMS = get_secret(
-    "AVAILABILITY_PARAMS",
+DATABASE_URL = get_secret(
+    "DATABASE_URL",
     ""
 )
 
 # ============================================================
-# 4. MICROSOFT ENTRA ID AUTHENTICATION
+# 4. DEFAULT AVAILABILITY FILTERS
+# ============================================================
+
+# Reconstructed from the visible Chrome DevTools payload.
+# For exact compatibility, configure AVAILABILITY_FILTERS_JSON
+# using the complete currentFilters array from DevTools.
+
+DEFAULT_FILTERS = [
+    {
+        "name": "Availability status",
+        "selected": [
+            "At stock mini",
+            "Missing",
+            "OK"
+        ],
+        "currentlyShown": 100
+    }
+]
+
+
+def get_availability_filters():
+
+    configured = get_secret(
+        "AVAILABILITY_FILTERS_JSON",
+        ""
+    )
+
+    if not configured:
+        return DEFAULT_FILTERS
+
+    if isinstance(configured, list):
+        filters = configured
+    else:
+        try:
+            filters = json.loads(configured)
+        except json.JSONDecodeError:
+            raise ValueError(
+                "AVAILABILITY_FILTERS_JSON must be valid JSON."
+            )
+
+    if not isinstance(filters, list):
+        raise ValueError(
+            "AVAILABILITY_FILTERS_JSON must contain a JSON array."
+        )
+
+    return filters
+
+
+# ============================================================
+# 5. MICROSOFT ENTRA ID AUTHENTICATION
 # ============================================================
 
 @st.cache_data(ttl=240, show_spinner=False)
@@ -138,7 +170,6 @@ def get_entra_token(
         client_secret,
         api_scope
     ]):
-
         raise ValueError(
             "Microsoft Entra ID configuration is incomplete."
         )
@@ -162,40 +193,36 @@ def get_entra_token(
     )
 
     if not response.ok:
-
         raise PermissionError(
             f"Microsoft Entra ID authentication failed: "
             f"HTTP {response.status_code}."
         )
 
-    token = response.json().get(
-        "access_token"
-    )
+    token = response.json().get("access_token")
 
     if not token:
-
         raise RuntimeError(
-            "No access token was returned."
+            "Microsoft Entra ID did not return an access token."
         )
 
     return token
 
 
 # ============================================================
-# 5. AUTHENTICATION HEADERS
+# 6. AUTHENTICATION HEADERS
 # ============================================================
 
 def build_headers():
 
     headers = {
         "Accept": "application/json",
-        "User-Agent": "Streamlit-Material-Overview/2.0"
+        "Content-Type": "application/json",
+        "User-Agent": "Streamlit-Material-Overview/4.0"
     }
 
     if AUTH_METHOD == "bearer":
 
         if not API_TOKEN:
-
             raise ValueError(
                 "API_TOKEN is missing from Streamlit Secrets."
             )
@@ -220,7 +247,6 @@ def build_headers():
     elif AUTH_METHOD == "api_key":
 
         if not API_KEY:
-
             raise ValueError(
                 "API_KEY is missing from Streamlit Secrets."
             )
@@ -230,19 +256,16 @@ def build_headers():
     elif AUTH_METHOD == "cookie":
 
         if not SESSION_COOKIE:
-
             raise ValueError(
-                "SESSION_COOKIE is missing."
+                "SESSION_COOKIE is missing from Streamlit Secrets."
             )
 
         headers["Cookie"] = SESSION_COOKIE
 
     elif AUTH_METHOD == "none":
-
         pass
 
     else:
-
         raise ValueError(
             f"Unsupported authentication method: {AUTH_METHOD}"
         )
@@ -251,7 +274,7 @@ def build_headers():
 
 
 # ============================================================
-# 6. API ERROR HANDLING
+# 7. API ERROR HANDLING
 # ============================================================
 
 class APIError(Exception):
@@ -259,111 +282,22 @@ class APIError(Exception):
     def __init__(
         self,
         message,
-        status_code=None,
-        endpoint=None
+        status_code=None
     ):
-
         super().__init__(message)
-
         self.status_code = status_code
-        self.endpoint = endpoint
 
-
-def check_response(response, endpoint):
-
-    status = response.status_code
-
-    if status == 401:
-
-        raise APIError(
-            "HTTP 401: Authentication failed. "
-            "Check your token and permissions.",
-            status,
-            endpoint
-        )
-
-    if status == 403:
-
-        raise APIError(
-            "HTTP 403: Access forbidden. "
-            "Check API permissions and corporate network access.",
-            status,
-            endpoint
-        )
-
-    if status == 400:
-
-        raise APIError(
-            "HTTP 400: Invalid request. "
-            "Check the JSON payload and query parameters.",
-            status,
-            endpoint
-        )
-
-    if status == 404:
-
-        raise APIError(
-            "HTTP 404: API endpoint not found.",
-            status,
-            endpoint
-        )
-
-    if status == 429:
-
-        raise APIError(
-            "HTTP 429: API rate limit exceeded.",
-            status,
-            endpoint
-        )
-
-    if status == 500:
-
-        raise APIError(
-            "HTTP 500: Internal Server Error. "
-            "The API failed while processing the request. "
-            "Verify the POST payload against Chrome DevTools. "
-            "If the request is correct, contact the API owner.",
-            status,
-            endpoint
-        )
-
-    if status >= 500:
-
-        raise APIError(
-            f"HTTP {status}: API server error.",
-            status,
-            endpoint
-        )
-
-    if status in [301, 302, 303, 307, 308]:
-
-        raise APIError(
-            "API redirected the request. "
-            "Corporate SSO authentication may be required.",
-            status,
-            endpoint
-        )
-
-    response.raise_for_status()
-
-
-# ============================================================
-# 7. GENERIC API REQUEST
-# ============================================================
 
 def call_api(
     endpoint,
     method="GET",
     params=None,
-    payload=None,
-    accept="application/json"
+    payload=None
 ):
 
     headers = build_headers()
 
-    headers["Accept"] = accept
-
-    request_kwargs = {
+    kwargs = {
         "headers": headers,
         "params": params,
         "timeout": TIMEOUT,
@@ -372,184 +306,126 @@ def call_api(
 
     if method.upper() == "POST":
 
-        if payload is not None:
-
-            request_kwargs["json"] = payload
-
         response = requests.post(
             endpoint,
-            **request_kwargs
+            json=payload,
+            **kwargs
         )
 
     else:
 
         response = requests.get(
             endpoint,
-            **request_kwargs
+            **kwargs
         )
 
-    check_response(
-        response,
-        endpoint
-    )
+    status = response.status_code
 
-    return response
-
-
-# ============================================================
-# 8. PARSE CONFIGURED JSON
-# ============================================================
-
-def parse_json_config(value, label):
-
-    if isinstance(value, (dict, list)):
-        return value
-
-    if not str(value).strip():
-        return None
-
-    try:
-
-        return json.loads(value)
-
-    except json.JSONDecodeError:
-
-        raise ValueError(
-            f"{label} must contain valid JSON."
+    if status == 400:
+        raise APIError(
+            "HTTP 400: Invalid request payload or parameters.",
+            status
         )
 
-
-# ============================================================
-# 9. AVAILABILITY API
-# ============================================================
-
-def get_availability_post(
-    country,
-    payload_override=None
-):
-
-    if payload_override is not None:
-
-        payload = payload_override
-
-    else:
-
-        payload = parse_json_config(
-            AVAILABILITY_PAYLOAD,
-            "AVAILABILITY_PAYLOAD"
+    if status == 401:
+        raise APIError(
+            "HTTP 401: Authentication failed. "
+            "Check your token and API permissions.",
+            status
         )
 
-    if payload is None:
-
-        raise ValueError(
-            "The availability POST payload is not configured. "
-            "Copy the exact request body from the successful "
-            "browser request's Payload tab."
+    if status == 403:
+        raise APIError(
+            "HTTP 403: Access forbidden. "
+            "Check API permissions and corporate network access.",
+            status
         )
 
-    params = parse_json_config(
-        AVAILABILITY_PARAMS,
-        "AVAILABILITY_PARAMS"
-    )
-
-    if params is not None and not isinstance(params, dict):
-
-        raise ValueError(
-            "AVAILABILITY_PARAMS must be a JSON object."
+    if status == 404:
+        raise APIError(
+            "HTTP 404: API endpoint not found.",
+            status
         )
 
-    response = call_api(
-        AVAILABILITY_API,
-        method="POST",
-        params=params,
-        payload=payload
-    )
-
-    return response.json()
-
-
-# ============================================================
-# 10. AVAILABILITY EXPORT API
-# ============================================================
-
-def get_availability_export(country):
-
-    response = call_api(
-        AVAILABILITY_EXPORT_API,
-        method="GET",
-        params={"country": country},
-        accept=(
-            "application/json, "
-            "text/csv, "
-            "application/vnd.openxmlformats-officedocument."
-            "spreadsheetml.sheet"
+    if status == 429:
+        raise APIError(
+            "HTTP 429: API rate limit exceeded.",
+            status
         )
-    )
+
+    if status >= 500:
+        raise APIError(
+            f"HTTP {status}: API server error. "
+            "Verify the exact request payload and contact "
+            "the API owner if the request is valid.",
+            status
+        )
+
+    if status in [301, 302, 303, 307, 308]:
+        raise APIError(
+            "The API redirected the request. "
+            "Interactive corporate SSO may be required.",
+            status
+        )
+
+    response.raise_for_status()
 
     content_type = response.headers.get(
         "Content-Type",
         ""
     ).lower()
 
-    content = response.content
-
-    if "json" in content_type:
-
-        return response.json()
-
-    if (
-        "spreadsheet" in content_type
-        or content[:2] == b"PK"
-    ):
-
-        return pd.read_excel(
-            BytesIO(content),
-            engine="openpyxl"
+    if "json" not in content_type:
+        raise APIError(
+            "The API did not return JSON."
         )
-
-    if (
-        "csv" in content_type
-        or "text/plain" in content_type
-    ):
-
-        return pd.read_csv(
-            BytesIO(content),
-            dtype=str
-        )
-
-    raise ValueError(
-        "Unsupported export response format. "
-        f"Content-Type: {content_type}"
-    )
-
-
-# ============================================================
-# 11. MATERIAL PRICE API
-# ============================================================
-
-def get_material_price(
-    material_number,
-    country,
-    plant_code
-):
-
-    params = {
-        "materialNumber": str(material_number),
-        "country": country,
-        "plantId": str(plant_code)
-    }
-
-    response = call_api(
-        PRICE_API,
-        method="GET",
-        params=params
-    )
 
     return response.json()
 
 
 # ============================================================
-# 12. NORMALIZATION UTILITIES
+# 8. AVAILABILITY API PAYLOAD
+# ============================================================
+
+def build_availability_payload(
+    country,
+    offset,
+    count
+):
+
+    return {
+        "apiName": None,
+        "count": int(count),
+        "country": country,
+        "currentFilters": get_availability_filters(),
+        "offset": int(offset),
+        "sortColumn": None,
+        "sortDirection": None,
+        "viewName": None
+    }
+
+
+def get_availability_page(
+    country,
+    offset=0,
+    count=25
+):
+
+    payload = build_availability_payload(
+        country,
+        offset,
+        count
+    )
+
+    return call_api(
+        endpoint=AVAILABILITY_API,
+        method="POST",
+        payload=payload
+    )
+
+
+# ============================================================
+# 9. JSON NORMALIZATION
 # ============================================================
 
 def normalize_key(value):
@@ -580,8 +456,8 @@ def find_records(data, expected_fields):
 
             matching = any(
                 expected.intersection(
-                    normalize_key(k)
-                    for k in item.keys()
+                    normalize_key(key)
+                    for key in item.keys()
                 )
                 for item in data
             )
@@ -602,14 +478,14 @@ def find_records(data, expected_fields):
     elif isinstance(data, dict):
 
         keys = {
-            normalize_key(k)
-            for k in data.keys()
+            normalize_key(key)
+            for key in data.keys()
         }
 
         if expected.intersection(keys):
             return [data]
 
-        preferred = [
+        preferred_keys = [
             "data",
             "items",
             "results",
@@ -617,10 +493,11 @@ def find_records(data, expected_fields):
             "records",
             "materials",
             "materialList",
-            "materialPrices"
+            "materialPrices",
+            "rows"
         ]
 
-        for key in preferred:
+        for key in preferred_keys:
 
             if key in data:
 
@@ -664,7 +541,6 @@ def standardize_columns(df, aliases):
         key = normalize_key(column)
 
         if key in alias_map:
-
             rename_map[column] = alias_map[key]
 
     df = df.rename(columns=rename_map)
@@ -678,13 +554,12 @@ def standardize_columns(df, aliases):
 
 
 # ============================================================
-# 13. NORMALIZE MATERIAL AVAILABILITY
+# 10. NORMALIZE MATERIAL AVAILABILITY
 # ============================================================
 
 def normalize_availability(data):
 
     if isinstance(data, pd.DataFrame):
-
         df = data.copy()
 
     else:
@@ -701,7 +576,6 @@ def normalize_availability(data):
         )
 
         if not records:
-
             return pd.DataFrame()
 
         df = pd.json_normalize(records)
@@ -725,11 +599,13 @@ def normalize_availability(data):
         "materialGroup": "Material Group",
 
         "materialDiscipline": "Material Discipline",
+        "discipline": "Material Discipline",
 
         "unit": "Unit",
         "baseUnit": "Unit",
 
         "materialRegime": "Material Regime",
+        "regime": "Material Regime",
 
         "criticality": "Criticality",
 
@@ -766,9 +642,8 @@ def normalize_availability(data):
     ]
 
     if missing:
-
         raise ValueError(
-            "Required columns missing: "
+            "Required availability columns missing: "
             + ", ".join(missing)
         )
 
@@ -799,7 +674,136 @@ def normalize_availability(data):
 
 
 # ============================================================
-# 14. NUMERIC CONVERSION
+# 11. AUTOMATIC PAGINATION
+# ============================================================
+
+def get_all_materials(
+    country="Angola",
+    page_size=25,
+    max_pages=1000
+):
+
+    all_frames = []
+
+    offset = 0
+
+    seen_pages = set()
+
+    progress = st.progress(0)
+
+    status = st.empty()
+
+    for page in range(max_pages):
+
+        response_data = get_availability_page(
+            country=country,
+            offset=offset,
+            count=page_size
+        )
+
+        page_df = normalize_availability(
+            response_data
+        )
+
+        if page_df.empty:
+            break
+
+        # Prevent repeated pages and infinite loops.
+
+        signature_data = page_df.to_json(
+            orient="records",
+            date_format="iso"
+        )
+
+        signature = hashlib.sha256(
+            signature_data.encode("utf-8")
+        ).hexdigest()
+
+        if signature in seen_pages:
+
+            st.warning(
+                "Repeated API page detected. "
+                "Pagination stopped to prevent duplicates."
+            )
+
+            break
+
+        seen_pages.add(signature)
+
+        all_frames.append(page_df)
+
+        records_received = len(page_df)
+
+        # Advance using the requested page size.
+        # This avoids overlapping pages if the API returns
+        # fewer usable rows after normalization.
+
+        offset += page_size
+
+        total_rows = sum(
+            len(frame)
+            for frame in all_frames
+        )
+
+        status.caption(
+            f"Retrieved {total_rows:,} material rows "
+            f"across {page + 1:,} pages."
+        )
+
+        progress.progress(
+            min(
+                (page + 1) / max_pages,
+                1.0
+            )
+        )
+
+        if records_received < page_size:
+            break
+
+    else:
+
+        st.warning(
+            "Maximum pagination limit reached. "
+            "The material dataset may be incomplete."
+        )
+
+    progress.empty()
+    status.empty()
+
+    if not all_frames:
+        return pd.DataFrame()
+
+    return pd.concat(
+        all_frames,
+        ignore_index=True
+    )
+
+
+# ============================================================
+# 12. MATERIAL PRICE API
+# ============================================================
+
+def get_material_price(
+    material_number,
+    country,
+    plant_code
+):
+
+    params = {
+        "materialNumber": str(material_number),
+        "country": country,
+        "plantId": str(plant_code)
+    }
+
+    return call_api(
+        endpoint=PRICE_API,
+        method="GET",
+        params=params
+    )
+
+
+# ============================================================
+# 13. NUMERIC CONVERSION
 # ============================================================
 
 def parse_number(value):
@@ -834,7 +838,6 @@ def parse_number(value):
             )
 
         else:
-
             value = value.replace(",", "")
 
     elif "," in value:
@@ -842,15 +845,12 @@ def parse_number(value):
         parts = value.split(",")
 
         if len(parts) == 2 and len(parts[-1]) <= 2:
-
             value = value.replace(",", ".")
 
         elif len(parts) == 2 and len(parts[-1]) == 3:
-
             value = value.replace(",", "")
 
         else:
-
             value = value.replace(",", ".")
 
     elif value.count(".") > 1:
@@ -871,7 +871,7 @@ def parse_number(value):
 
 
 # ============================================================
-# 15. NORMALIZE MATERIAL PRICES
+# 14. NORMALIZE MATERIAL PRICES
 # ============================================================
 
 def normalize_price(data):
@@ -930,7 +930,6 @@ def normalize_price(data):
     for column in numeric_columns:
 
         if column not in df.columns:
-
             df[column] = float("nan")
 
         df[column] = df[column].apply(
@@ -944,14 +943,13 @@ def normalize_price(data):
     ]:
 
         if column not in df.columns:
-
             df[column] = None
 
     return df
 
 
 # ============================================================
-# 16. PRICE SELECTION RULE
+# 15. MATERIAL PRICE SELECTION
 # ============================================================
 
 def empty_price_result(status):
@@ -971,7 +969,6 @@ def empty_price_result(status):
 def select_price(df):
 
     if df.empty:
-
         return empty_price_result(
             "No Price Data"
         )
@@ -983,6 +980,8 @@ def select_price(df):
         |
         df["Stock Value USD"].fillna(0).ne(0)
     )
+
+    # If only one valuation exists, retain its price.
 
     if len(df) == 1:
 
@@ -1066,7 +1065,7 @@ def select_price(df):
 
 
 # ============================================================
-# 17. PROCESS ONE MATERIAL + PLANT
+# 16. PROCESS MATERIAL PRICE
 # ============================================================
 
 def process_material_price(
@@ -1130,7 +1129,7 @@ def process_material_price(
 
 
 # ============================================================
-# 18. BATCH PRICE RETRIEVAL
+# 17. BATCH MATERIAL PRICE RETRIEVAL
 # ============================================================
 
 def retrieve_all_prices(
@@ -1177,25 +1176,47 @@ def retrieve_all_prices(
                 country
             )
 
-            futures[future] = True
+            futures[future] = (
+                row["Material Number"],
+                row["Plant Code"]
+            )
 
         for future in as_completed(futures):
 
-            result, valuation_df, error = (
-                future.result()
-            )
+            try:
 
-            results.append(result)
-
-            if not valuation_df.empty:
-
-                valuations.append(
-                    valuation_df
+                result, valuation_df, error = (
+                    future.result()
                 )
 
-            if error:
+                results.append(result)
 
-                errors.append(error)
+                if not valuation_df.empty:
+                    valuations.append(valuation_df)
+
+                if error:
+                    errors.append(error)
+
+            except Exception as error:
+
+                material, plant = futures[future]
+
+                result = {
+                    "Material Number": str(material),
+                    "Plant Code": str(plant)
+                }
+
+                result.update(
+                    empty_price_result("API Error")
+                )
+
+                results.append(result)
+
+                errors.append({
+                    "Material Number": str(material),
+                    "Plant Code": str(plant),
+                    "Error": str(error)
+                })
 
             completed += 1
 
@@ -1208,9 +1229,7 @@ def retrieve_all_prices(
                 f"of {total:,} material/plant combinations"
             )
 
-    price_results = pd.DataFrame(
-        results
-    )
+    price_results = pd.DataFrame(results)
 
     valuation_results = (
         pd.concat(
@@ -1221,9 +1240,7 @@ def retrieve_all_prices(
         else pd.DataFrame()
     )
 
-    error_results = pd.DataFrame(
-        errors
-    )
+    error_results = pd.DataFrame(errors)
 
     return (
         price_results,
@@ -1233,7 +1250,7 @@ def retrieve_all_prices(
 
 
 # ============================================================
-# 19. MERGE PRICES WITH MATERIAL LIST
+# 18. MERGE MATERIAL PRICES
 # ============================================================
 
 def merge_prices(
@@ -1242,7 +1259,6 @@ def merge_prices(
 ):
 
     if price_results.empty:
-
         return availability_df.copy()
 
     return availability_df.merge(
@@ -1257,7 +1273,7 @@ def merge_prices(
 
 
 # ============================================================
-# 20. POSTGRESQL
+# 19. POSTGRESQL CONNECTION
 # ============================================================
 
 @st.cache_resource
@@ -1287,19 +1303,26 @@ def json_safe(value):
         ]
 
     if isinstance(value, (datetime, pd.Timestamp)):
-
         return value.isoformat()
 
-    if pd.isna(value):
-
+    if value is None:
         return None
 
-    if hasattr(value, "item"):
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
 
+    if hasattr(value, "item"):
         return value.item()
 
     return value
 
+
+# ============================================================
+# 20. SAVE TO POSTGRESQL
+# ============================================================
 
 def save_to_postgresql(
     material_df,
@@ -1307,14 +1330,11 @@ def save_to_postgresql(
 ):
 
     if not DATABASE_URL:
-
         raise ValueError(
             "DATABASE_URL is not configured."
         )
 
-    engine = get_engine(
-        DATABASE_URL
-    )
+    engine = get_engine(DATABASE_URL)
 
     with engine.begin() as conn:
 
@@ -1338,7 +1358,9 @@ def save_to_postgresql(
             )
         """))
 
-        # Replace current snapshot in dedicated application tables.
+        # These are dedicated snapshot tables.
+        # Existing rows are replaced when saving.
+
         conn.execute(
             text("DELETE FROM material_overview")
         )
@@ -1367,9 +1389,7 @@ def save_to_postgresql(
                         clean["Plant Code"]
                     ),
 
-                    "record_json": json.dumps(
-                        clean
-                    )
+                    "record_json": json.dumps(clean)
                 })
 
             conn.execute(
@@ -1408,9 +1428,7 @@ def save_to_postgresql(
                         clean["Plant Code"]
                     ),
 
-                    "valuation_json": json.dumps(
-                        clean
-                    )
+                    "valuation_json": json.dumps(clean)
                 })
 
             conn.execute(
@@ -1430,17 +1448,18 @@ def save_to_postgresql(
             )
 
 
+# ============================================================
+# 21. READ POSTGRESQL
+# ============================================================
+
 def read_postgresql():
 
     if not DATABASE_URL:
-
         raise ValueError(
             "DATABASE_URL is not configured."
         )
 
-    engine = get_engine(
-        DATABASE_URL
-    )
+    engine = get_engine(DATABASE_URL)
 
     with engine.connect() as conn:
 
@@ -1456,7 +1475,7 @@ def read_postgresql():
 
 
 # ============================================================
-# 21. EXCEL EXPORT
+# 22. EXCEL EXPORT
 # ============================================================
 
 def export_excel(
@@ -1486,21 +1505,14 @@ def export_excel(
                 index=False
             )
 
-            ws = writer.sheets[
-                sheet_name
-            ]
+            ws = writer.sheets[sheet_name]
 
             ws.freeze_panes = "A2"
-
-            ws.auto_filter.ref = (
-                ws.dimensions
-            )
+            ws.auto_filter.ref = ws.dimensions
 
             for column_cells in ws.columns:
 
-                letter = (
-                    column_cells[0].column_letter
-                )
+                letter = column_cells[0].column_letter
 
                 max_length = max(
                     len(str(cell.value or ""))
@@ -1518,35 +1530,27 @@ def export_excel(
 
 
 # ============================================================
-# 22. SESSION STATE
+# 23. SESSION STATE
 # ============================================================
 
 defaults = {
-
     "availability_df": pd.DataFrame(),
-
     "material_df": pd.DataFrame(),
-
     "valuation_df": pd.DataFrame(),
-
     "error_df": pd.DataFrame(),
-
     "sql_df": pd.DataFrame(),
-
     "last_refresh": None,
-
-    "last_source": None
+    "last_country": None
 }
 
 for key, value in defaults.items():
 
     if key not in st.session_state:
-
         st.session_state[key] = value
 
 
 # ============================================================
-# 23. SIDEBAR
+# 24. SIDEBAR
 # ============================================================
 
 with st.sidebar:
@@ -1558,11 +1562,32 @@ with st.sidebar:
         ["Angola"]
     )
 
+    page_size = st.number_input(
+        "Records Per API Page",
+        min_value=1,
+        max_value=500,
+        value=25,
+        step=25
+    )
+
+    max_pages = st.number_input(
+        "Maximum Pages",
+        min_value=1,
+        max_value=10000,
+        value=1000,
+        step=100
+    )
+
     max_workers = st.slider(
         "Parallel Price API Requests",
         min_value=1,
         max_value=5,
         value=2
+    )
+
+    st.caption(
+        "Recommended initial settings: "
+        "25 records per page and 2 parallel requests."
     )
 
     st.divider()
@@ -1572,27 +1597,17 @@ with st.sidebar:
     )
 
     st.caption("Availability API")
-
-    st.code(
-        "/api/v1/material/availability-on-stock"
-    )
+    st.code("/api/v1/material/availability-on-stock")
 
     st.caption("Material Price API")
-
-    st.code(
-        "/api/v1/material/material-price"
-    )
+    st.code("/api/v1/material/material-price")
 
     if st.session_state["last_refresh"]:
 
-        st.success("Last retrieval")
+        st.success("Last synchronization")
 
         st.caption(
             st.session_state["last_refresh"]
-        )
-
-        st.caption(
-            f"Source: {st.session_state['last_source']}"
         )
 
     st.divider()
@@ -1603,26 +1618,20 @@ with st.sidebar:
     ):
 
         for key, value in defaults.items():
-
             st.session_state[key] = value
 
         st.rerun()
 
 
 # ============================================================
-# 24. APPLICATION TABS
+# 25. APPLICATION TABS
 # ============================================================
 
 tab1, tab2, tab3, tab4 = st.tabs([
-
     "Material Overview",
-
     "Material Prices",
-
     "PostgreSQL Database",
-
     "API Diagnostics"
-
 ])
 
 
@@ -1635,67 +1644,6 @@ with tab1:
     st.subheader(
         "Material Availability and Price Overview"
     )
-
-    source = st.radio(
-        "Material Data Source",
-        [
-            "API POST",
-            "API Export",
-            "Upload Excel / CSV"
-        ],
-        horizontal=True
-    )
-
-    uploaded_file = None
-
-    payload_override = None
-
-    if source == "Upload Excel / CSV":
-
-        uploaded_file = st.file_uploader(
-            "Upload Material Availability File",
-            type=[
-                "xlsx",
-                "xls",
-                "csv"
-            ]
-        )
-
-    elif source == "API POST":
-
-        with st.expander(
-            "API POST Payload Configuration"
-        ):
-
-            st.caption(
-                "Paste the exact JSON payload from "
-                "Chrome DevTools > Network > "
-                "availability-on-stock > Payload."
-            )
-
-            payload_text = st.text_area(
-                "POST JSON Payload",
-                value=AVAILABILITY_PAYLOAD,
-                height=180
-            )
-
-            if payload_text.strip():
-
-                try:
-
-                    payload_override = json.loads(
-                        payload_text
-                    )
-
-                    st.success(
-                        "Valid JSON payload."
-                    )
-
-                except json.JSONDecodeError:
-
-                    st.error(
-                        "Invalid JSON payload."
-                    )
 
     col1, col2 = st.columns(2)
 
@@ -1714,65 +1662,25 @@ with tab1:
             use_container_width=True
         )
 
-    # ========================================================
-    # LOAD MATERIAL DATA
-    # ========================================================
-
     if retrieve_all or retrieve_list:
 
         try:
 
             with st.spinner(
-                "Loading material availability..."
+                "Retrieving material availability..."
             ):
 
-                if source == "API POST":
-
-                    raw_data = get_availability_post(
-                        country,
-                        payload_override
-                    )
-
-                elif source == "API Export":
-
-                    raw_data = get_availability_export(
-                        country
-                    )
-
-                else:
-
-                    if uploaded_file is None:
-
-                        raise ValueError(
-                            "Please upload an Excel or CSV file."
-                        )
-
-                    if uploaded_file.name.lower().endswith(
-                        ".csv"
-                    ):
-
-                        raw_data = pd.read_csv(
-                            uploaded_file,
-                            dtype=str
-                        )
-
-                    else:
-
-                        raw_data = pd.read_excel(
-                            uploaded_file,
-                            dtype=str
-                        )
-
-                availability_df = (
-                    normalize_availability(raw_data)
+                availability_df = get_all_materials(
+                    country=country,
+                    page_size=int(page_size),
+                    max_pages=int(max_pages)
                 )
 
             if availability_df.empty:
 
                 st.warning(
-                    "No material records found. "
-                    "Check the API response structure "
-                    "or uploaded file."
+                    "No material records returned. "
+                    "Check the API response and filters."
                 )
 
             else:
@@ -1782,8 +1690,8 @@ with tab1:
                 ] = availability_df
 
                 st.success(
-                    f"Loaded {len(availability_df):,} "
-                    "material rows."
+                    f"Retrieved {len(availability_df):,} "
+                    "material availability rows."
                 )
 
                 if retrieve_all:
@@ -1842,17 +1750,16 @@ with tab1:
                 )
 
                 st.session_state[
-                    "last_source"
-                ] = source
+                    "last_country"
+                ] = country
 
         except APIError as error:
 
             st.error(str(error))
 
             st.warning(
-                "The API request failed. "
-                "Try the API Export option if supported, "
-                "or upload an authorized Excel/CSV export."
+                "Check the complete currentFilters JSON "
+                "in Chrome DevTools > Payload > View source."
             )
 
         except Exception as error:
@@ -1862,7 +1769,7 @@ with tab1:
             )
 
     # ========================================================
-    # DISPLAY MATERIAL DATA
+    # MATERIAL TABLE
     # ========================================================
 
     material_df = st.session_state[
@@ -1883,36 +1790,35 @@ with tab1:
 
         with col2:
 
-            plants = sorted(
+            plant_options = sorted(
                 material_df[
                     "Plant Code"
-                ].dropna().unique()
+                ].dropna().unique().tolist()
             )
 
             selected_plants = st.multiselect(
                 "Plant Code",
-                plants,
-                default=plants
+                plant_options,
+                default=plant_options
             )
 
         with col3:
 
             if "Price Selection Status" in material_df.columns:
 
-                statuses = sorted(
+                status_options = sorted(
                     material_df[
                         "Price Selection Status"
-                    ].dropna().unique()
+                    ].dropna().unique().tolist()
                 )
 
                 selected_statuses = st.multiselect(
                     "Price Selection Status",
-                    statuses,
-                    default=statuses
+                    status_options,
+                    default=status_options
                 )
 
             else:
-
                 selected_statuses = []
 
         filtered_df = material_df.copy()
@@ -1996,7 +1902,6 @@ with tab1:
                 )
 
             else:
-
                 total_value = 0
 
             st.metric(
@@ -2005,11 +1910,10 @@ with tab1:
             )
 
         # ====================================================
-        # TABLE
+        # DISPLAY COLUMNS
         # ====================================================
 
         preferred_columns = [
-
             "Material Number",
             "Material Description",
             "Manufacturer Name",
@@ -2059,10 +1963,6 @@ with tab1:
             height=650
         )
 
-        # ====================================================
-        # EXCEL EXPORT
-        # ====================================================
-
         excel_data = export_excel(
             filtered_df,
             st.session_state["valuation_df"],
@@ -2070,7 +1970,7 @@ with tab1:
         )
 
         st.download_button(
-            "Download Material Overview",
+            "Download Material Overview With Prices",
             data=excel_data,
             file_name="Material_Stock_Price_Overview.xlsx",
             mime=(
@@ -2083,8 +1983,8 @@ with tab1:
     else:
 
         st.info(
-            "Select a material data source and "
-            "retrieve the material list."
+            "Click 'Retrieve All Materials and Prices' "
+            "to load the material database."
         )
 
 
@@ -2107,11 +2007,11 @@ with tab2:
         materials = sorted(
             valuation_df[
                 "Material Number"
-            ].dropna().unique()
+            ].dropna().unique().tolist()
         )
 
         selected_material = st.selectbox(
-            "Material Number",
+            "Select Material Number",
             materials
         )
 
@@ -2147,7 +2047,7 @@ with tab2:
     else:
 
         st.info(
-            "No valuation data loaded."
+            "No material valuation records loaded."
         )
 
 
@@ -2164,7 +2064,8 @@ with tab3:
     if not DATABASE_URL:
 
         st.warning(
-            "DATABASE_URL is not configured."
+            "DATABASE_URL is not configured "
+            "in Streamlit Secrets."
         )
 
     else:
@@ -2205,13 +2106,18 @@ with tab3:
 
                 try:
 
-                    save_to_postgresql(
-                        material_df,
-                        valuation_df
-                    )
+                    with st.spinner(
+                        "Saving material data..."
+                    ):
+
+                        save_to_postgresql(
+                            material_df,
+                            valuation_df
+                        )
 
                     st.success(
-                        "Data saved successfully."
+                        "Material data saved successfully "
+                        "to PostgreSQL."
                     )
 
                 except Exception as error:
@@ -2222,17 +2128,19 @@ with tab3:
 
             try:
 
-                st.session_state[
-                    "sql_df"
-                ] = read_postgresql()
+                with st.spinner(
+                    "Reading PostgreSQL database..."
+                ):
+
+                    st.session_state[
+                        "sql_df"
+                    ] = read_postgresql()
 
             except Exception as error:
 
                 st.error(str(error))
 
-        sql_df = st.session_state[
-            "sql_df"
-        ]
+        sql_df = st.session_state["sql_df"]
 
         if not sql_df.empty:
 
@@ -2254,33 +2162,74 @@ with tab3:
 
 with tab4:
 
-    st.subheader(
-        "API Diagnostics"
-    )
+    st.subheader("API Diagnostics")
 
     st.markdown(
         """
-        ### HTTP 500 troubleshooting
+        ### Material Availability API
 
-        A 500 response means the API server failed
-        while processing the request.
+        **Method:** POST
 
-        Check the successful request in Chrome DevTools:
+        **Endpoint:** `/api/v1/material/availability-on-stock`
 
-        1. Open **Network**.
-        2. Select **availability-on-stock**.
-        3. Open **Payload**.
-        4. Copy the JSON request body.
-        5. Configure the same payload in Streamlit.
-        6. Check whether additional query parameters are required.
+        The request contains:
 
-        If the same request works in Chrome but fails
-        from Streamlit Community Cloud, ask the API owner
-        to investigate the request and gateway logs.
+        - `apiName`
+        - `count`
+        - `country`
+        - `currentFilters`
+        - `offset`
+        - `sortColumn`
+        - `sortDirection`
+        - `viewName`
 
-        Do not expose access tokens, cookies or credentials.
+        ### Material Price API
+
+        **Method:** GET
+
+        **Endpoint:** `/api/v1/material/material-price`
+
+        Parameters:
+
+        - `materialNumber`
+        - `country`
+        - `plantId`
+
+        ### Material Price Selection
+
+        A valuation qualifies when:
+
+        **Stock Quantity != 0 OR Stock Value != 0**
+
+        If multiple valuations qualify, the price is
+        flagged for review.
+
+        ### Authentication
+
+        HTTP 401 or 403 requires valid API authorization.
+
+        HTTP 500 requires checking the complete POST payload
+        and, if necessary, the corporate API server logs.
         """
     )
+
+    st.divider()
+
+    st.markdown("### Current Availability Payload")
+
+    try:
+
+        payload_preview = build_availability_payload(
+            country=country,
+            offset=0,
+            count=int(page_size)
+        )
+
+        st.json(payload_preview)
+
+    except Exception as error:
+
+        st.error(str(error))
 
     st.divider()
 
@@ -2291,7 +2240,7 @@ with tab4:
     if not error_df.empty:
 
         st.warning(
-            f"{len(error_df)} price API requests failed."
+            f"{len(error_df)} material price requests failed."
         )
 
         st.dataframe(
