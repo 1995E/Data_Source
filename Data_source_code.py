@@ -5,12 +5,13 @@ import json
 import time
 import uuid
 import math
-import tempfile
 import hashlib
 import logging
+import tempfile
 import re
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pandas as pd
 import requests
@@ -48,6 +49,17 @@ st.title("📊 SCEF Data Extractor")
 #
 # NEW:
 # SCEF_MATERIAL_PRICE_BEARER_TOKEN = "..."
+#
+# Optional:
+# SCEF_MATERIAL_NUMBER_COLUMN = ""
+# SCEF_MATERIAL_PLANT_COLUMN = ""
+#
+# Install:
+# streamlit
+# pandas
+# requests
+# sqlalchemy
+# psycopg2-binary
 
 
 DATABASE_URL = st.secrets["DATABASE_URL"]
@@ -65,25 +77,22 @@ MIN_API_BATCH_SIZE = 100
 MAX_TRACKING_WO_BATCH_SIZE = 10000
 MAX_STANDARD_BATCH_SIZE = 100000
 
-# Material price configuration
-PRICE_REQUEST_DELAY = 0.05
-PRICE_REQUEST_TIMEOUT = (20, 60)
+PRICE_API_WORKERS = 5
+PRICE_DB_BATCH_SIZE = 500
 PRICE_MAX_RETRIES = 3
-PRICE_COMMIT_BATCH_SIZE = 100
+PRICE_REQUEST_DELAY = 0.05
 
-# Accepted valuation type prefixes
-PRICE_VALUATION_PREFIXES = (
-    "BLOC-",
-    "BLOCK-"
-)
+UNIT_PRICE_COLUMN = "Unit price"
+PRICE_CURRENCY_COLUMN = "Unit price currency"
+PRICE_VALUATION_COLUMN = "Price valuation type"
+PRICE_UPDATED_COLUMN = "Price updated at"
 
-# Priority:
-# BLOC- first
-# BLOCK- second
-PRICE_VALUATION_PRIORITY = {
-    "BLOC-": 0,
-    "BLOCK-": 1
-}
+PRICE_METADATA_COLUMNS = [
+    UNIT_PRICE_COLUMN,
+    PRICE_CURRENCY_COLUMN,
+    PRICE_VALUATION_COLUMN,
+    PRICE_UPDATED_COLUMN
+]
 
 
 @st.cache_resource
@@ -118,10 +127,13 @@ API_BASE_URL = (
 
 COUNTRY = "Angola"
 
+# NEW MATERIAL PRICE ENDPOINT
+
 MATERIAL_PRICE_ENDPOINT = (
     API_BASE_URL
     + "/api/v1/material/material-price"
 )
+
 
 CONFIG = {
 
@@ -171,15 +183,12 @@ CONFIG = {
         "max_batch_size": MAX_STANDARD_BATCH_SIZE,
 
         "default_filter": {
-
             "name": "Availability status",
-
             "selected": [
                 "At stock mini",
                 "Missing",
                 "OK"
             ],
-
             "currentlyShown": 100
         }
     },
@@ -206,11 +215,8 @@ CONFIG = {
         "max_batch_size": MAX_STANDARD_BATCH_SIZE,
 
         "default_filter": {
-
             "name": "Planned Order Status",
-
             "selected": ["Opened"],
-
             "currentlyShown": 100
         }
     }
@@ -223,10 +229,7 @@ CONFIG = {
 
 def get_secret_token(secret_name):
 
-    token = st.secrets.get(
-        secret_name,
-        ""
-    )
+    token = st.secrets.get(secret_name, "")
 
     if not token:
         return ""
@@ -267,7 +270,6 @@ ALLOWED_TABLES = {
 def validate_table_name(table_name):
 
     if table_name not in ALLOWED_TABLES:
-
         raise ValueError(
             f"Invalid database table: {table_name}"
         )
@@ -277,20 +279,14 @@ def validate_table_name(table_name):
 
 def quote_identifier(identifier):
 
-    return (
-        '"'
-        + identifier.replace('"', '""')
-        + '"'
-    )
+    return '"' + str(identifier).replace('"', '""') + '"'
 
 
 def table_exists(table_name):
 
     validate_table_name(table_name)
 
-    return inspect(engine).has_table(
-        table_name
-    )
+    return inspect(engine).has_table(table_name)
 
 
 def get_table_columns(table_name):
@@ -302,29 +298,21 @@ def get_table_columns(table_name):
 
     return [
         col["name"]
-        for col in inspect(engine).get_columns(
-            table_name
-        )
+        for col in inspect(engine).get_columns(table_name)
     ]
 
 
 def get_database_size():
 
     query = text("""
-        SELECT pg_database_size(
-            current_database()
-        )
+        SELECT pg_database_size(current_database())
     """)
 
     with engine.connect() as conn:
 
-        size_bytes = conn.execute(
-            query
-        ).scalar()
+        size_bytes = conn.execute(query).scalar()
 
-    return float(
-        size_bytes or 0
-    ) / (1024 * 1024)
+    return float(size_bytes or 0) / (1024 * 1024)
 
 
 # ==========================================================
@@ -336,8 +324,7 @@ def initialize_database():
     with engine.begin() as conn:
 
         conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS
-            refresh_history (
+            CREATE TABLE IF NOT EXISTS refresh_history (
                 id BIGSERIAL PRIMARY KEY,
                 table_name TEXT,
                 refresh_time TIMESTAMPTZ,
@@ -347,21 +334,15 @@ def initialize_database():
             )
         """))
 
-        # Persistent material price cache
         conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS
-            material_price_cache (
-                material_number TEXT NOT NULL,
-                plant TEXT NOT NULL,
-                unit_price NUMERIC,
-                valuation_type TEXT,
-                currency TEXT,
-                price_status TEXT,
-                last_updated TIMESTAMPTZ,
-                PRIMARY KEY (
-                    material_number,
-                    plant
-                )
+            CREATE TABLE IF NOT EXISTS material_price_history (
+                id BIGSERIAL PRIMARY KEY,
+                refresh_time TIMESTAMPTZ,
+                total_materials BIGINT,
+                prices_found BIGINT,
+                prices_missing BIGINT,
+                api_errors BIGINT,
+                extraction_complete BOOLEAN
             )
         """))
 
@@ -370,30 +351,7 @@ initialize_database()
 
 
 # ==========================================================
-# 7. MATERIAL OVERVIEW PRICE COLUMN
-# ==========================================================
-
-def ensure_material_price_column():
-
-    if not table_exists(
-        "material_overview"
-    ):
-        return
-
-    with engine.begin() as conn:
-
-        conn.execute(text("""
-            ALTER TABLE material_overview
-            ADD COLUMN IF NOT EXISTS
-            "Unit price" NUMERIC
-        """))
-
-
-ensure_material_price_column()
-
-
-# ==========================================================
-# 8. REFRESH HISTORY
+# 7. REFRESH HISTORY
 # ==========================================================
 
 def get_last_refresh(table_name):
@@ -415,14 +373,32 @@ def get_last_refresh(table_name):
 
         return conn.execute(
             query,
-            {
-                "table_name": table_name
-            }
+            {"table_name": table_name}
         ).fetchone()
 
 
+def get_last_price_refresh():
+
+    query = text("""
+        SELECT
+            refresh_time,
+            total_materials,
+            prices_found,
+            prices_missing,
+            api_errors
+        FROM material_price_history
+        WHERE extraction_complete = TRUE
+        ORDER BY id DESC
+        LIMIT 1
+    """)
+
+    with engine.connect() as conn:
+
+        return conn.execute(query).fetchone()
+
+
 # ==========================================================
-# 9. SQL FILTERING
+# 8. SQL FILTERING
 # ==========================================================
 
 def build_sql_filter(
@@ -433,9 +409,7 @@ def build_sql_filter(
 
     validate_table_name(table_name)
 
-    columns = get_table_columns(
-        table_name
-    )
+    columns = get_table_columns(table_name)
 
     conditions = []
     params = {}
@@ -456,9 +430,7 @@ def build_sql_filter(
             if col == "_scef_row_id":
                 continue
 
-            quoted_col = quote_identifier(
-                col
-            )
+            quoted_col = quote_identifier(col)
 
             search_conditions.append(
                 f"CAST({quoted_col} AS TEXT) "
@@ -468,16 +440,10 @@ def build_sql_filter(
         if search_conditions:
 
             conditions.append(
-                "("
-                + " OR ".join(
-                    search_conditions
-                )
-                + ")"
+                "(" + " OR ".join(search_conditions) + ")"
             )
 
-            params["search"] = (
-                f"%{escaped_search}%"
-            )
+            params["search"] = f"%{escaped_search}%"
 
     if recommendation != "All":
 
@@ -489,33 +455,26 @@ def build_sql_filter(
 
         if rec_cols:
 
-            rec_col = quote_identifier(
-                rec_cols[0]
-            )
+            rec_col = quote_identifier(rec_cols[0])
 
             conditions.append(
-                f"CAST({rec_col} AS TEXT) "
-                "= :recommendation"
+                f"CAST({rec_col} AS TEXT) = :recommendation"
             )
 
-            params["recommendation"] = (
-                recommendation
-            )
+            params["recommendation"] = recommendation
 
     where_clause = ""
 
     if conditions:
-
         where_clause = (
-            " WHERE "
-            + " AND ".join(conditions)
+            " WHERE " + " AND ".join(conditions)
         )
 
     return where_clause, params
 
 
 # ==========================================================
-# 10. DATABASE RECORD COUNT
+# 9. DATABASE RECORD COUNT
 # ==========================================================
 
 def count_database_records(
@@ -529,12 +488,10 @@ def count_database_records(
     if not table_exists(table_name):
         return 0
 
-    where_clause, params = (
-        build_sql_filter(
-            table_name,
-            search_term,
-            recommendation
-        )
+    where_clause, params = build_sql_filter(
+        table_name,
+        search_term,
+        recommendation
     )
 
     query = text(f"""
@@ -554,7 +511,7 @@ def count_database_records(
 
 
 # ==========================================================
-# 11. SQL PAGINATION
+# 10. SQL PAGINATION
 # ==========================================================
 
 def load_database_page(
@@ -570,29 +527,19 @@ def load_database_page(
     if not table_exists(table_name):
         return pd.DataFrame()
 
-    page_number = max(
-        1,
-        int(page_number)
-    )
+    page_number = max(1, int(page_number))
 
     page_size = max(
         1,
-        min(
-            int(page_size),
-            5000
-        )
+        min(int(page_size), 5000)
     )
 
-    offset = (
-        page_number - 1
-    ) * page_size
+    offset = (page_number - 1) * page_size
 
-    where_clause, params = (
-        build_sql_filter(
-            table_name,
-            search_term,
-            recommendation
-        )
+    where_clause, params = build_sql_filter(
+        table_name,
+        search_term,
+        recommendation
     )
 
     params["limit"] = page_size
@@ -617,21 +564,17 @@ def load_database_page(
 
 
 # ==========================================================
-# 12. RECOMMENDATION OPTIONS
+# 11. RECOMMENDATION OPTIONS
 # ==========================================================
 
-def get_recommendation_options(
-    table_name
-):
+def get_recommendation_options(table_name):
 
     validate_table_name(table_name)
 
     if not table_exists(table_name):
         return ["All"]
 
-    columns = get_table_columns(
-        table_name
-    )
+    columns = get_table_columns(table_name)
 
     rec_cols = [
         col
@@ -642,14 +585,11 @@ def get_recommendation_options(
     if not rec_cols:
         return ["All"]
 
-    rec_col = quote_identifier(
-        rec_cols[0]
-    )
+    rec_col = quote_identifier(rec_cols[0])
 
     query = text(f"""
         SELECT DISTINCT
-            CAST({rec_col} AS TEXT)
-            AS recommendation
+            CAST({rec_col} AS TEXT) AS recommendation
         FROM {quote_identifier(table_name)}
         WHERE {rec_col} IS NOT NULL
         ORDER BY recommendation
@@ -657,9 +597,7 @@ def get_recommendation_options(
 
     with engine.connect() as conn:
 
-        rows = conn.execute(
-            query
-        ).fetchall()
+        rows = conn.execute(query).fetchall()
 
     options = [
         row[0]
@@ -671,40 +609,22 @@ def get_recommendation_options(
 
 
 # ==========================================================
-# 13. API SESSION AND AUTHENTICATION
+# 12. API SESSION AND AUTHENTICATION
 # ==========================================================
 
-def build_headers(
-    token,
-    origin
-):
+def build_headers(token, origin):
 
     origin = origin.strip().rstrip("/")
 
     return {
-
-        "Authorization": (
-            f"Bearer {token.strip()}"
-        ),
-
-        "Accept": (
-            "application/json, "
-            "text/plain, */*"
-        ),
-
-        "Content-Type": (
-            "application/json"
-        ),
-
+        "Authorization": f"Bearer {token.strip()}",
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json",
         "Origin": origin,
-
         "Referer": f"{origin}/",
-
         "User-Agent": (
-            "Mozilla/5.0 "
-            "(Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 "
-            "(KHTML, like Gecko) "
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/131.0.0.0 Safari/537.36"
         )
     }
@@ -729,21 +649,14 @@ def create_api_session():
         pool_maxsize=5
     )
 
-    session.mount(
-        "https://",
-        adapter
-    )
-
-    session.mount(
-        "http://",
-        adapter
-    )
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
 
     return session
 
 
 # ==========================================================
-# 14. API RESPONSE PARSER
+# 13. API RESPONSE PARSER
 # ==========================================================
 
 def extract_api_items(data):
@@ -778,9 +691,7 @@ def extract_api_items(data):
                     "data"
                 ]:
 
-                    nested = value.get(
-                        nested_key
-                    )
+                    nested = value.get(nested_key)
 
                     if isinstance(nested, list):
                         return nested
@@ -825,23 +736,17 @@ def extract_api_total(data):
             if isinstance(value, bool):
                 continue
 
-            if isinstance(
-                value,
-                (int, float)
-            ):
+            if isinstance(value, (int, float)):
                 return int(value)
 
-            if (
-                isinstance(value, str)
-                and value.isdigit()
-            ):
+            if isinstance(value, str) and value.isdigit():
                 return int(value)
 
     return None
 
 
 # ==========================================================
-# 15. NORMALIZE API RECORDS
+# 14. NORMALIZE API RECORDS
 # ==========================================================
 
 def normalize_api_batch(items):
@@ -860,10 +765,7 @@ def normalize_api_batch(items):
                     ensure_ascii=False,
                     default=str
                 )
-                if isinstance(
-                    value,
-                    (dict, list)
-                )
+                if isinstance(value, (dict, list))
                 else (
                     None
                     if value is None
@@ -876,7 +778,7 @@ def normalize_api_batch(items):
 
 
 # ==========================================================
-# 16. POSTGRESQL INSERT
+# 15. POSTGRESQL INSERT
 # ==========================================================
 
 def copy_dataframe_to_postgresql(
@@ -902,10 +804,6 @@ def copy_dataframe_to_postgresql(
 
         try:
 
-            # ------------------------------------------
-            # PSYCOPG 3
-            # ------------------------------------------
-
             if hasattr(cursor, "copy"):
 
                 copy_sql = (
@@ -913,9 +811,7 @@ def copy_dataframe_to_postgresql(
                     f"({quoted_columns}) FROM STDIN"
                 )
 
-                with cursor.copy(
-                    copy_sql
-                ) as copy:
+                with cursor.copy(copy_sql) as copy:
 
                     for row in df.itertuples(
                         index=False,
@@ -934,14 +830,7 @@ def copy_dataframe_to_postgresql(
                 raw_connection.commit()
                 return
 
-            # ------------------------------------------
-            # PSYCOPG2
-            # ------------------------------------------
-
-            elif hasattr(
-                cursor,
-                "copy_expert"
-            ):
+            elif hasattr(cursor, "copy_expert"):
 
                 buffer = io.StringIO()
 
@@ -951,9 +840,8 @@ def copy_dataframe_to_postgresql(
                     lineterminator="\n"
                 )
 
-                null_marker = (
-                    "__SCEF_SQL_NULL__"
-                )
+                # PostgreSQL CSV NULL is an unquoted empty field.
+                # csv.writer quotes literal empty strings.
 
                 for row in df.itertuples(
                     index=False,
@@ -961,24 +849,23 @@ def copy_dataframe_to_postgresql(
                 ):
 
                     writer.writerow([
-                        null_marker
-                        if pd.isna(value)
+                        None
+                        if value is None
                         else str(value)
                         for value in row
                     ])
 
                 buffer.seek(0)
 
-                copy_csv_sql = (
+                copy_sql = (
                     f"COPY {quote_identifier(table_name)} "
                     f"({quoted_columns}) "
                     "FROM STDIN WITH "
-                    "(FORMAT CSV, "
-                    "NULL '__SCEF_SQL_NULL__')"
+                    "(FORMAT CSV, NULL '')"
                 )
 
                 cursor.copy_expert(
-                    copy_csv_sql,
+                    copy_sql,
                     buffer
                 )
 
@@ -987,9 +874,11 @@ def copy_dataframe_to_postgresql(
                 return
 
             else:
+
                 raw_connection.rollback()
 
         finally:
+
             cursor.close()
 
     except Exception:
@@ -998,9 +887,8 @@ def copy_dataframe_to_postgresql(
         raise
 
     finally:
-        raw_connection.close()
 
-    # SQLAlchemy fallback
+        raw_connection.close()
 
     with engine.begin() as conn:
 
@@ -1015,7 +903,7 @@ def copy_dataframe_to_postgresql(
 
 
 # ==========================================================
-# 17. API REQUEST WITH ADAPTIVE BATCH SIZE
+# 16. API REQUEST WITH ADAPTIVE BATCH SIZE
 # ==========================================================
 
 def fetch_api_page(
@@ -1030,9 +918,7 @@ def fetch_api_page(
     status_placeholder
 ):
 
-    current_count = int(
-        requested_count
-    )
+    current_count = int(requested_count)
 
     min_batch_size = min(
         current_count,
@@ -1044,21 +930,13 @@ def fetch_api_page(
     while True:
 
         payload = {
-
             "apiName": None,
-
             "count": current_count,
-
             "country": country,
-
             "currentFilters": filters,
-
             "offset": offset,
-
             "sortColumn": None,
-
             "sortDirection": None,
-
             "viewName": None
         }
 
@@ -1078,13 +956,9 @@ def fetch_api_page(
 
             data = response.json()
 
-            items = extract_api_items(
-                data
-            )
+            items = extract_api_items(data)
 
-            api_total = extract_api_total(
-                data
-            )
+            api_total = extract_api_total(data)
 
             return (
                 items,
@@ -1100,20 +974,11 @@ def fetch_api_page(
                 else None
             )
 
-            if status_code in (
-                401,
-                403
-            ):
+            if status_code in (401, 403):
                 raise
 
             if status_code not in (
-                408,
-                413,
-                429,
-                500,
-                502,
-                503,
-                504
+                408, 413, 429, 500, 502, 503, 504
             ):
                 raise
 
@@ -1134,8 +999,7 @@ def fetch_api_page(
                 "API request failed after "
                 f"{MAX_API_RETRIES} retries. "
                 f"Offset: {offset}. "
-                f"Last error: "
-                f"{type(last_error).__name__}"
+                f"Last error: {last_error}"
             ) from last_error
 
         if current_count > min_batch_size:
@@ -1146,23 +1010,18 @@ def fetch_api_page(
             )
 
         status_placeholder.warning(
-            "API request failed. "
             f"Retrying offset {offset:,} "
             f"with {current_count:,} records. "
-            f"Attempt "
-            f"{retry_number}/{MAX_API_RETRIES}."
+            f"Attempt {retry_number}/{MAX_API_RETRIES}."
         )
 
         time.sleep(
-            min(
-                2 ** retry_number,
-                8
-            )
+            min(2 ** retry_number, 8)
         )
 
 
 # ==========================================================
-# 18. API EXTRACTION TO POSTGRESQL
+# 17. API EXTRACTION TO POSTGRESQL
 # ==========================================================
 
 def fetch_and_save_to_postgresql(
@@ -1192,10 +1051,7 @@ def fetch_and_save_to_postgresql(
 
     all_columns = []
 
-    current_batch_size = int(
-        page_size
-    )
-
+    current_batch_size = int(page_size)
     api_total_records = None
 
     progress = st.progress(0)
@@ -1212,16 +1068,13 @@ def fetch_and_save_to_postgresql(
 
             while True:
 
-                if (
-                    page_limit > 0
-                    and pages >= page_limit
-                ):
+                if page_limit > 0 and pages >= page_limit:
                     break
 
                 status.info(
                     f"Requesting page {pages + 1:,} | "
                     f"Offset: {offset:,} | "
-                    f"Batch: {current_batch_size:,}"
+                    f"Batch size: {current_batch_size:,}"
                 )
 
                 (
@@ -1240,9 +1093,7 @@ def fetch_and_save_to_postgresql(
                     status_placeholder=status
                 )
 
-                current_batch_size = (
-                    actual_request_size
-                )
+                current_batch_size = actual_request_size
 
                 if reported_total is not None:
                     api_total_records = reported_total
@@ -1255,21 +1106,14 @@ def fetch_and_save_to_postgresql(
                     isinstance(item, dict)
                     for item in items
                 ):
-
                     raise ValueError(
                         "API returned invalid records."
                     )
 
                 if len(items) > actual_request_size:
-
                     raise ValueError(
-                        "API returned more records "
-                        "than requested."
+                        "API returned more records than requested."
                     )
-
-                # --------------------------------------
-                # DETECT REPEATED PAGES
-                # --------------------------------------
 
                 page_signature = hashlib.sha256(
                     json.dumps(
@@ -1282,65 +1126,41 @@ def fetch_and_save_to_postgresql(
 
                 if (
                     previous_page_signature is not None
-                    and page_signature
-                    == previous_page_signature
+                    and page_signature == previous_page_signature
                 ):
-
                     raise ValueError(
-                        "API returned an identical "
-                        "consecutive page. "
+                        "API returned identical consecutive pages. "
                         "Existing database preserved."
                     )
 
-                previous_page_signature = (
-                    page_signature
-                )
+                previous_page_signature = page_signature
 
-                # --------------------------------------
-                # NORMALIZE RECORDS
-                # --------------------------------------
+                batch_df = normalize_api_batch(items)
 
-                batch_df = normalize_api_batch(
-                    items
-                )
+                # Avoid conflicts with locally maintained price fields.
+                if table_name == "material_overview":
 
-                # --------------------------------------
-                # CREATE STAGING TABLE
-                # --------------------------------------
+                    batch_df = batch_df.drop(
+                        columns=[
+                            col
+                            for col in PRICE_METADATA_COLUMNS
+                            if col in batch_df.columns
+                        ],
+                        errors="ignore"
+                    )
 
                 if not staging_created:
 
-                    all_columns = list(
-                        batch_df.columns
-                    )
+                    all_columns = list(batch_df.columns)
 
                     if not all_columns:
-
                         raise ValueError(
-                            "API returned records "
-                            "without columns."
+                            "API returned records without columns."
                         )
 
                     if "_scef_row_id" in all_columns:
-
                         raise ValueError(
-                            "Reserved column conflict."
-                        )
-
-                    # Prevent conflict with the
-                    # calculated Unit price column.
-
-                    if table_name == "material_overview":
-
-                        all_columns = [
-                            col
-                            for col in all_columns
-                            if col != "Unit price"
-                        ]
-
-                        batch_df = batch_df.drop(
-                            columns=["Unit price"],
-                            errors="ignore"
+                            "Reserved column name conflict."
                         )
 
                     column_definitions = ", ".join(
@@ -1363,17 +1183,6 @@ def fetch_and_save_to_postgresql(
 
                     staging_created = True
 
-                # --------------------------------------
-                # ADD NEW COLUMNS
-                # --------------------------------------
-
-                if table_name == "material_overview":
-
-                    batch_df = batch_df.drop(
-                        columns=["Unit price"],
-                        errors="ignore"
-                    )
-
                 new_columns = [
                     col
                     for col in batch_df.columns
@@ -1390,17 +1199,10 @@ def fetch_and_save_to_postgresql(
                                 ALTER TABLE
                                 {quote_identifier(staging_table)}
                                 ADD COLUMN
-                                {quote_identifier(col)}
-                                TEXT
+                                {quote_identifier(col)} TEXT
                             """))
 
-                    all_columns.extend(
-                        new_columns
-                    )
-
-                # --------------------------------------
-                # INSERT DATA
-                # --------------------------------------
+                    all_columns.extend(new_columns)
 
                 batch_df = batch_df.reindex(
                     columns=all_columns
@@ -1411,9 +1213,7 @@ def fetch_and_save_to_postgresql(
                     staging_table
                 )
 
-                batch_count = len(
-                    batch_df
-                )
+                batch_count = len(batch_df)
 
                 total_records += batch_count
                 pages += 1
@@ -1430,9 +1230,7 @@ def fetch_and_save_to_postgresql(
 
                 with metrics_placeholder.container():
 
-                    col1, col2, col3, col4 = (
-                        st.columns(4)
-                    )
+                    col1, col2, col3, col4 = st.columns(4)
 
                     col1.metric(
                         "Records Extracted",
@@ -1457,10 +1255,8 @@ def fetch_and_save_to_postgresql(
                 if api_total_records is not None:
 
                     if total_records > api_total_records:
-
                         raise ValueError(
-                            "API returned more records "
-                            "than its reported total."
+                            "API returned more records than its total."
                         )
 
                     progress_value = min(
@@ -1485,57 +1281,47 @@ def fetch_and_save_to_postgresql(
                         0.99
                     )
 
-                progress.progress(
-                    progress_value
-                )
+                progress.progress(progress_value)
 
                 if (
                     api_total_records is not None
                     and total_records >= api_total_records
                 ):
-
                     extraction_complete = True
                     break
+
+                # A short page normally indicates the final page.
+                if len(items) < actual_request_size:
+                    extraction_complete = True
+                    break
+
+                del batch_df
+                del items
 
                 if delay > 0:
                     time.sleep(delay)
 
-        # ----------------------------------------------
-        # VALIDATE EXTRACTION
-        # ----------------------------------------------
-
         if total_records == 0:
-
             raise ValueError(
                 "API returned zero records. "
                 "Existing database preserved."
             )
 
         if not extraction_complete:
-
             raise ValueError(
-                "Extraction stopped before completion. "
-                "Set Max Pages to 0."
+                f"Extraction stopped after {pages:,} pages. "
+                "Existing database preserved. "
+                "Set Max Pages to 0 for a complete refresh."
             )
 
-        # ----------------------------------------------
-        # ADD PRICE COLUMN TO STAGING TABLE
-        # ----------------------------------------------
-
+        # Add Unit price columns to the staging table
+        # before the atomic replacement.
         if table_name == "material_overview":
 
-            with engine.begin() as conn:
-
-                conn.execute(text(f"""
-                    ALTER TABLE
-                    {quote_identifier(staging_table)}
-                    ADD COLUMN IF NOT EXISTS
-                    "Unit price" NUMERIC
-                """))
-
-        # ----------------------------------------------
-        # ATOMIC TABLE REPLACEMENT
-        # ----------------------------------------------
+            ensure_material_price_columns(
+                staging_table,
+                validate=False
+            )
 
         with engine.begin() as conn:
 
@@ -1545,10 +1331,20 @@ def fetch_and_save_to_postgresql(
                         hashtext(:table_name)
                     )
                 """),
-                {
-                    "table_name": table_name
-                }
+                {"table_name": table_name}
             )
+
+            # Preserve previously retrieved prices when
+            # material number and plant still match.
+            if (
+                table_name == "material_overview"
+                and table_exists("material_overview")
+            ):
+
+                preserve_existing_material_prices(
+                    conn,
+                    staging_table
+                )
 
             conn.execute(text(f"""
                 DROP TABLE IF EXISTS
@@ -1581,44 +1377,18 @@ def fetch_and_save_to_postgresql(
                 """),
                 {
                     "table_name": table_name,
-                    "refresh_time": datetime.now(
-                        timezone.utc
-                    ),
+                    "refresh_time": datetime.now(timezone.utc),
                     "total_records": total_records,
                     "pages_fetched": pages
                 }
             )
 
-        # ----------------------------------------------
-        # RESTORE CACHED PRICES
-        # ----------------------------------------------
-
-        if table_name == "material_overview":
-
-            try:
-
-                restore_cached_material_prices()
-
-            except Exception:
-
-                logging.exception(
-                    "Unable to restore cached prices."
-                )
-
-                status.warning(
-                    "Materials refreshed, but cached "
-                    "prices could not be restored. "
-                    "Use Refresh Unit Prices."
-                )
-
         progress.progress(1.0)
 
-        elapsed = (
-            time.monotonic() - start_time
-        )
+        elapsed = time.monotonic() - start_time
 
         status.success(
-            "Extraction completed successfully. "
+            f"Extraction completed successfully. "
             f"{total_records:,} records saved "
             f"in {elapsed:,.1f} seconds."
         )
@@ -1649,10 +1419,10 @@ def fetch_and_save_to_postgresql(
 
 
 # ==========================================================
-# 19. MATERIAL PRICE UTILITIES
+# 18. MATERIAL PRICE COLUMN IDENTIFICATION
 # ==========================================================
 
-def normalize_field_name(value):
+def normalize_column_name(value):
 
     return re.sub(
         r"[^a-z0-9]",
@@ -1661,21 +1431,282 @@ def normalize_field_name(value):
     )
 
 
+MATERIAL_COLUMN_CANDIDATES = [
+    "Material Number",
+    "Material number",
+    "Material N°",
+    "Material No",
+    "Material No.",
+    "Material",
+    "MaterialNumber",
+    "materialNumber",
+    "material_number",
+    "material",
+    "MATNR"
+]
+
+PLANT_COLUMN_CANDIDATES = [
+    "Plant",
+    "Plant Code",
+    "PlantCode",
+    "plant",
+    "plantCode",
+    "WERKS"
+]
+
+
 def find_matching_column(
     columns,
-    candidates
+    candidates,
+    configured_name=""
 ):
 
-    normalized = {
-        normalize_field_name(col): col
+    if configured_name:
+
+        for col in columns:
+
+            if col == configured_name:
+                return col
+
+        raise ValueError(
+            f"Configured column '{configured_name}' "
+            "was not found."
+        )
+
+    normalized_columns = {
+        normalize_column_name(col): col
         for col in columns
     }
 
     for candidate in candidates:
 
-        key = normalize_field_name(
-            candidate
+        normalized = normalize_column_name(candidate)
+
+        if normalized in normalized_columns:
+            return normalized_columns[normalized]
+
+    return None
+
+
+def get_material_identification_columns(
+    table_name="material_overview"
+):
+
+    columns = get_table_columns(table_name)
+
+    configured_material = st.secrets.get(
+        "SCEF_MATERIAL_NUMBER_COLUMN",
+        ""
+    )
+
+    configured_plant = st.secrets.get(
+        "SCEF_MATERIAL_PLANT_COLUMN",
+        ""
+    )
+
+    material_col = find_matching_column(
+        columns,
+        MATERIAL_COLUMN_CANDIDATES,
+        configured_material
+    )
+
+    plant_col = find_matching_column(
+        columns,
+        PLANT_COLUMN_CANDIDATES,
+        configured_plant
+    )
+
+    return material_col, plant_col
+
+
+# ==========================================================
+# 19. CREATE MATERIAL PRICE COLUMNS
+# ==========================================================
+
+def ensure_material_price_columns(
+    table_name="material_overview",
+    validate=True
+):
+
+    if validate:
+        validate_table_name(table_name)
+
+    if not inspect(engine).has_table(table_name):
+        return
+
+    with engine.begin() as conn:
+
+        conn.execute(text(f"""
+            ALTER TABLE {quote_identifier(table_name)}
+            ADD COLUMN IF NOT EXISTS
+            {quote_identifier(UNIT_PRICE_COLUMN)}
+            NUMERIC(20, 6)
+        """))
+
+        conn.execute(text(f"""
+            ALTER TABLE {quote_identifier(table_name)}
+            ADD COLUMN IF NOT EXISTS
+            {quote_identifier(PRICE_CURRENCY_COLUMN)}
+            TEXT
+        """))
+
+        conn.execute(text(f"""
+            ALTER TABLE {quote_identifier(table_name)}
+            ADD COLUMN IF NOT EXISTS
+            {quote_identifier(PRICE_VALUATION_COLUMN)}
+            TEXT
+        """))
+
+        conn.execute(text(f"""
+            ALTER TABLE {quote_identifier(table_name)}
+            ADD COLUMN IF NOT EXISTS
+            {quote_identifier(PRICE_UPDATED_COLUMN)}
+            TIMESTAMPTZ
+        """))
+
+
+# ==========================================================
+# 20. PRESERVE PRICES WHEN REFRESHING MATERIAL OVERVIEW
+# ==========================================================
+
+def preserve_existing_material_prices(
+    conn,
+    staging_table
+):
+
+    old_columns = get_table_columns(
+        "material_overview"
+    )
+
+    new_columns = [
+        col["name"]
+        for col in inspect(engine).get_columns(
+            staging_table
         )
+    ]
+
+    old_material = find_matching_column(
+        old_columns,
+        MATERIAL_COLUMN_CANDIDATES,
+        st.secrets.get(
+            "SCEF_MATERIAL_NUMBER_COLUMN",
+            ""
+        )
+    )
+
+    new_material = find_matching_column(
+        new_columns,
+        MATERIAL_COLUMN_CANDIDATES,
+        st.secrets.get(
+            "SCEF_MATERIAL_NUMBER_COLUMN",
+            ""
+        )
+    )
+
+    old_plant = find_matching_column(
+        old_columns,
+        PLANT_COLUMN_CANDIDATES,
+        st.secrets.get(
+            "SCEF_MATERIAL_PLANT_COLUMN",
+            ""
+        )
+    )
+
+    new_plant = find_matching_column(
+        new_columns,
+        PLANT_COLUMN_CANDIDATES,
+        st.secrets.get(
+            "SCEF_MATERIAL_PLANT_COLUMN",
+            ""
+        )
+    )
+
+    if not old_material or not new_material:
+        return
+
+    if UNIT_PRICE_COLUMN not in old_columns:
+        return
+
+    # Preserve only exact material + plant matches.
+    # Never copy a plant-specific price to another plant.
+
+    if not old_plant or not new_plant:
+        return
+
+    old_material_q = quote_identifier(old_material)
+    new_material_q = quote_identifier(new_material)
+
+    old_plant_q = quote_identifier(old_plant)
+    new_plant_q = quote_identifier(new_plant)
+
+    common_price_columns = [
+        col
+        for col in PRICE_METADATA_COLUMNS
+        if col in old_columns
+        and col in new_columns
+    ]
+
+    if not common_price_columns:
+        return
+
+    set_clause = ", ".join(
+        f"{quote_identifier(col)} = old.{quote_identifier(col)}"
+        for col in common_price_columns
+    )
+
+    # DISTINCT ON prevents duplicate source matches.
+    # Prefer the most recently updated price.
+
+    old_select = ", ".join(
+        quote_identifier(col)
+        for col in common_price_columns
+    )
+
+    query = text(f"""
+        UPDATE {quote_identifier(staging_table)} AS new
+        SET {set_clause}
+        FROM (
+            SELECT DISTINCT ON (
+                {old_material_q},
+                {old_plant_q}
+            )
+                {old_material_q},
+                {old_plant_q},
+                {old_select}
+            FROM {quote_identifier("material_overview")}
+            WHERE {quote_identifier(UNIT_PRICE_COLUMN)}
+                  IS NOT NULL
+            ORDER BY
+                {old_material_q},
+                {old_plant_q},
+                {quote_identifier("_scef_row_id")} DESC
+        ) AS old
+        WHERE TRIM(new.{new_material_q}::TEXT)
+              = TRIM(old.{old_material_q}::TEXT)
+          AND TRIM(new.{new_plant_q}::TEXT)
+              = TRIM(old.{old_plant_q}::TEXT)
+    """)
+
+    conn.execute(query)
+
+
+# ==========================================================
+# 21. MATERIAL PRICE API RESPONSE PARSER
+# ==========================================================
+
+def get_field(record, candidates):
+
+    if not isinstance(record, dict):
+        return None
+
+    normalized = {
+        normalize_column_name(key): value
+        for key, value in record.items()
+    }
+
+    for candidate in candidates:
+
+        key = normalize_column_name(candidate)
 
         if key in normalized:
             return normalized[key]
@@ -1683,74 +1714,10 @@ def find_matching_column(
     return None
 
 
-def get_material_columns():
-
-    columns = get_table_columns(
-        "material_overview"
-    )
-
-    material_col = find_matching_column(
-        columns,
-        [
-            "materialNumber",
-            "material_number",
-            "materialNo",
-            "material",
-            "materialCode",
-            "materialId",
-            "material n°",
-            "material n",
-            "articleNumber"
-        ]
-    )
-
-    plant_col = find_matching_column(
-        columns,
-        [
-            "plant",
-            "plantCode",
-            "plantNumber",
-            "plantId",
-            "site"
-        ]
-    )
-
-    return material_col, plant_col
-
-
-def normalize_material_number(value):
-
-    if value is None:
-        return ""
-
-    material = str(value).strip()
-
-    if material.lower() in (
-        "none",
-        "nan",
-        "null"
-    ):
-        return ""
-
-    return material
-
-
-def normalize_plant(value):
-
-    if value is None:
-        return ""
-
-    return str(value).strip()
-
-
-# ==========================================================
-# 20. MATERIAL PRICE RESPONSE PARSER
-# ==========================================================
-
 def extract_price_records(data):
 
     """
-    Supports common SCEF response structures:
+    Supports common API response structures:
 
     [
         {...},
@@ -1767,11 +1734,11 @@ def extract_price_records(data):
 
     {
         "data": {
-            "items": [...]
+            "materialPrices": [...]
         }
     }
 
-    Also supports a single price record.
+    A single price record is also supported.
     """
 
     if isinstance(data, list):
@@ -1794,7 +1761,8 @@ def extract_price_records(data):
             "materialPrices",
             "materialPrice",
             "prices",
-            "result"
+            "valuations",
+            "valuationTypes"
         ]:
 
             value = data.get(key)
@@ -1809,54 +1777,45 @@ def extract_price_records(data):
 
             if isinstance(value, dict):
 
-                return extract_price_records(
-                    value
-                )
+                return extract_price_records(value)
 
-        return [data]
+        # Single record
+        if get_field(
+            data,
+            [
+                "valuationType",
+                "valuation_type",
+                "Valuation Type",
+                "bwtar"
+            ]
+        ) is not None:
 
-    return []
+            return [data]
 
-
-def get_record_value(
-    record,
-    candidates
-):
-
-    normalized_record = {
-        normalize_field_name(key): value
-        for key, value in record.items()
-    }
-
-    for candidate in candidates:
-
-        key = normalize_field_name(
-            candidate
-        )
-
-        if key in normalized_record:
-
-            return normalized_record[key]
-
-    return None
+    raise ValueError(
+        "Unsupported material price API response format. "
+        "Inspect the Network > Response JSON and update "
+        "extract_price_records() if required."
+    )
 
 
 # ==========================================================
-# 21. PRICE NUMBER CONVERSION
+# 22. PRICE NUMBER NORMALIZATION
 # ==========================================================
 
-def parse_price(value):
+def parse_price_value(value):
 
     """
-    Converts values such as:
+    Converts examples:
 
     427.18
-    "427.18"
-    "427,18"
-    "1,427.18"
-    "1.427,18"
+    427,18
+    1,427.18
+    1.427,18
 
-    into Decimal.
+    to Decimal.
+
+    Does not round monetary values.
     """
 
     if value is None:
@@ -1865,10 +1824,7 @@ def parse_price(value):
     if isinstance(value, bool):
         return None
 
-    if isinstance(value, Decimal):
-        return value if value.is_finite() else None
-
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float, Decimal)):
 
         try:
             result = Decimal(str(value))
@@ -1881,8 +1837,11 @@ def parse_price(value):
     if not value:
         return None
 
+    value = value.replace(" ", "")
+    value = value.replace("\u00a0", "")
+
     value = re.sub(
-        r"[^\d,.\-]",
+        r"[^0-9,.\-]",
         "",
         value
     )
@@ -1894,83 +1853,60 @@ def parse_price(value):
 
         if value.rfind(",") > value.rfind("."):
 
-            value = (
-                value.replace(".", "")
-                .replace(",", ".")
-            )
+            value = value.replace(".", "")
+            value = value.replace(",", ".")
 
         else:
 
-            value = value.replace(
-                ",",
-                ""
-            )
+            value = value.replace(",", "")
 
     elif "," in value:
 
-        value = value.replace(
-            ",",
-            "."
-        )
+        value = value.replace(",", ".")
 
     try:
 
         result = Decimal(value)
 
-        return (
-            result
-            if result.is_finite()
-            else None
-        )
+        if not result.is_finite():
+            return None
+
+        return result
 
     except InvalidOperation:
-
         return None
 
 
 # ==========================================================
-# 22. SELECT MATERIAL UNIT PRICE
+# 23. SELECT PRICE WITH BLOC- VALUATION
 # ==========================================================
 
-def select_material_unit_price(
-    price_records,
-    requested_plant
+def select_bloc_price(
+    records,
+    requested_plant=None
 ):
 
     """
-    Selection rules:
+    Business rules:
 
-    1. Only valuation types starting with
-       BLOC- or BLOCK- are accepted.
-
-    2. If BLOC- and BLOCK- both exist,
-       BLOC- is preferred.
-
-    3. Matching plant is preferred.
-
-    4. Positive stock quantity is preferred.
-
-    5. If several equally ranked prices remain,
-       select only when their prices agree.
-       Otherwise return ambiguous.
-
-    No arbitrary price is selected.
+    1. Valuation Type must start with BLOC-.
+    2. Match requested plant when available.
+    3. Ignore non-BLOC valuations.
+    4. If several BLOC records remain for the
+       same plant, use the first valid API record.
+    5. Do not select another plant's price.
     """
 
-    candidates = []
+    valid_records = []
 
-    requested_plant = normalize_plant(
-        requested_plant
-    ).upper()
+    for record in records:
 
-    for record in price_records:
-
-        valuation_type = get_record_value(
+        valuation_type = get_field(
             record,
             [
                 "valuationType",
                 "valuation_type",
-                "valuationTypeName",
+                "Valuation Type",
                 "valuation",
                 "bwtar"
             ]
@@ -1981,82 +1917,46 @@ def select_material_unit_price(
 
         valuation_type = str(
             valuation_type
-        ).strip().upper()
+        ).strip()
 
-        matching_prefix = None
-
-        for prefix in PRICE_VALUATION_PREFIXES:
-
-            if valuation_type.startswith(
-                prefix
-            ):
-
-                matching_prefix = prefix
-                break
-
-        if matching_prefix is None:
+        if not valuation_type.upper().startswith("BLOC-"):
             continue
 
-        price_value = get_record_value(
-            record,
-            [
-                "price",
-                "prices",
-                "unitPrice",
-                "unit_price",
-                "materialPrice",
-                "material_price",
-                "standardPrice",
-                "movingAveragePrice",
-                "priceUSD",
-                "priceUsd",
-                "priceInUsd",
-                "priceInUSD",
-                "priceValue",
-                "priceAmount",
-                "unitPriceUSD",
-                "unitPriceUsd",
-                "verpr",
-                "stprs"
-            ]
-        )
-
-        unit_price = parse_price(
-            price_value
-        )
-
-        if unit_price is None:
-            continue
-
-        plant = get_record_value(
+        plant = get_field(
             record,
             [
                 "plant",
                 "plantCode",
-                "plantNumber",
+                "plant_code",
+                "Plant",
                 "werks"
             ]
         )
 
-        plant = normalize_plant(
-            plant
-        ).upper()
-
-        stock_quantity = get_record_value(
+        price_value = get_field(
             record,
             [
-                "stockQuantity",
-                "stockQty",
-                "quantity",
-                "stock"
+                "prices",
+                "price",
+                "unitPrice",
+                "unit_price",
+                "materialPrice",
+                "material_price",
+                "priceValue",
+                "amount",
+                "standardPrice",
+                "stprs"
             ]
         )
 
-        stock_quantity = parse_price(
-            stock_quantity
+        parsed_price = parse_price_value(
+            price_value
         )
 
-        currency = get_record_value(
+        if parsed_price is None:
+            continue
+
+        currency = get_field(
             record,
             [
                 "currency",
@@ -2066,156 +1966,89 @@ def select_material_unit_price(
             ]
         )
 
-        # The screenshot labels prices in USD.
-        # Missing currency is not assumed to
-        # be USD for conversion purposes.
-
-        plant_priority = (
-            0
-            if plant == requested_plant
-            else 1
-        )
-
-        valuation_priority = (
-            PRICE_VALUATION_PRIORITY[
-                matching_prefix
-            ]
-        )
-
-        stock_priority = (
-            0
-            if (
-                stock_quantity is not None
-                and stock_quantity > 0
-            )
-            else 1
-        )
-
-        candidates.append({
-
-            "unit_price": unit_price,
-
+        valid_records.append({
+            "price": parsed_price,
             "valuation_type": valuation_type,
-
-            "plant": plant,
-
+            "plant": (
+                str(plant).strip()
+                if plant is not None
+                else None
+            ),
             "currency": (
                 str(currency).strip()
                 if currency is not None
-                else ""
-            ),
-
-            "priority": (
-                plant_priority,
-                valuation_priority,
-                stock_priority
+                else "USD"
             )
         })
 
-    if not candidates:
+    if not valid_records:
+        return None
 
-        return {
-            "unit_price": None,
-            "valuation_type": None,
-            "currency": None,
-            "status": "No BLOC/BLOCK price"
-        }
+    if requested_plant:
 
-    # Prefer exact plant matches when the
-    # API provides plant information.
+        requested_plant = str(
+            requested_plant
+        ).strip().upper()
 
-    exact_matches = [
-        candidate
-        for candidate in candidates
-        if candidate["plant"] == requested_plant
-    ]
+        matching_plant = [
+            record
+            for record in valid_records
+            if record["plant"] is not None
+            and record["plant"].upper()
+            == requested_plant
+        ]
 
-    if exact_matches:
+        if matching_plant:
+            return matching_plant[0]
 
-        candidates = exact_matches
+        # If API omits plant information,
+        # allow a BLOC record without plant.
+        without_plant = [
+            record
+            for record in valid_records
+            if record["plant"] is None
+        ]
 
-    else:
+        if without_plant:
+            return without_plant[0]
 
-        known_plants = {
-            candidate["plant"]
-            for candidate in candidates
-            if candidate["plant"]
-        }
+        return None
 
-        if known_plants:
-
-            return {
-                "unit_price": None,
-                "valuation_type": None,
-                "currency": None,
-                "status": "Plant mismatch"
-            }
-
-    candidates.sort(
-        key=lambda item: item["priority"]
-    )
-
-    best_priority = candidates[0][
-        "priority"
-    ]
-
-    best_candidates = [
-        item
-        for item in candidates
-        if item["priority"] == best_priority
-    ]
-
-    unique_prices = {
-        item["unit_price"]
-        for item in best_candidates
+    # If no plant was requested, avoid
+    # choosing arbitrarily between plants.
+    distinct_plants = {
+        record["plant"]
+        for record in valid_records
+        if record["plant"] is not None
     }
 
-    unique_currencies = {
-        item["currency"].upper()
-        for item in best_candidates
-        if item["currency"]
-    }
+    if len(distinct_plants) > 1:
+        return None
 
-    if (
-        len(unique_prices) > 1
-        or len(unique_currencies) > 1
-    ):
-
-        return {
-            "unit_price": None,
-            "valuation_type": None,
-            "currency": None,
-            "status": "Ambiguous prices"
-        }
-
-    selected = best_candidates[0]
-
-    return {
-
-        "unit_price": selected["unit_price"],
-
-        "valuation_type": selected[
-            "valuation_type"
-        ],
-
-        "currency": selected[
-            "currency"
-        ],
-
-        "status": "Success"
-    }
+    return valid_records[0]
 
 
 # ==========================================================
-# 23. FETCH PRICE FROM SCEF API
+# 24. FETCH MATERIAL PRICE FROM API
 # ==========================================================
 
 def fetch_material_price(
-    session,
     material_number,
     plant,
     token
 ):
+
+    """
+    Endpoint from browser screenshot:
+
+    GET /api/v1/material/material-price
+
+    Query parameters:
+
+    materialNumber
+    country
+    plantId
+    """
 
     headers = build_headers(
         token=token,
@@ -2223,452 +2056,63 @@ def fetch_material_price(
     )
 
     params = {
-
-        "materialNumber": material_number,
-
-        "country": COUNTRY,
-
-        "plantId": plant
+        "materialNumber": str(material_number),
+        "country": COUNTRY
     }
+
+    if plant:
+        params["plantId"] = str(plant)
 
     last_error = None
 
-    for attempt in range(
-        PRICE_MAX_RETRIES + 1
-    ):
-
-        try:
-
-            response = session.get(
-                MATERIAL_PRICE_ENDPOINT,
-                headers=headers,
-                params=params,
-                timeout=PRICE_REQUEST_TIMEOUT
-            )
-
-            response.raise_for_status()
-
-            data = response.json()
-
-            records = extract_price_records(
-                data
-            )
-
-            return select_material_unit_price(
-                price_records=records,
-                requested_plant=plant
-            )
-
-        except requests.exceptions.HTTPError as error:
-
-            status_code = (
-                error.response.status_code
-                if error.response is not None
-                else None
-            )
-
-            if status_code in (
-                401,
-                403
-            ):
-                raise
-
-            if status_code not in (
-                408,
-                429,
-                500,
-                502,
-                503,
-                504
-            ):
-                raise
-
-            last_error = error
-
-        except (
-            requests.exceptions.Timeout,
-            requests.exceptions.ConnectionError
-        ) as error:
-
-            last_error = error
-
-        if attempt < PRICE_MAX_RETRIES:
-
-            time.sleep(
-                min(
-                    2 ** (attempt + 1),
-                    10
-                )
-            )
-
-    raise RuntimeError(
-        "Material price API request failed "
-        f"for material {material_number}, "
-        f"plant {plant}: {last_error}"
-    )
-
-
-# ==========================================================
-# 24. GET UNIQUE MATERIALS FROM DATABASE
-# ==========================================================
-
-def get_material_price_targets(
-    missing_only=False
-):
-
-    if not table_exists(
-        "material_overview"
-    ):
-        return []
-
-    material_col, plant_col = (
-        get_material_columns()
-    )
-
-    if not material_col:
-
-        raise ValueError(
-            "Material number column not found "
-            "in Material Overview."
-        )
-
-    if not plant_col:
-
-        raise ValueError(
-            "Plant column not found "
-            "in Material Overview."
-        )
-
-    material_identifier = (
-        quote_identifier(material_col)
-    )
-
-    plant_identifier = (
-        quote_identifier(plant_col)
-    )
-
-    missing_condition = ""
-
-    if missing_only:
-
-        missing_condition = """
-            AND NOT EXISTS (
-                SELECT 1
-                FROM material_price_cache c
-                WHERE c.material_number =
-                    TRIM(CAST(
-                        m.{material_col} AS TEXT
-                    ))
-                  AND c.plant =
-                    TRIM(CAST(
-                        m.{plant_col} AS TEXT
-                    ))
-                  AND c.price_status = 'Success'
-            )
-        """.format(
-            material_col=material_identifier,
-            plant_col=plant_identifier
-        )
-
-    query = text(f"""
-        SELECT DISTINCT
-            TRIM(
-                CAST(
-                    m.{material_identifier}
-                    AS TEXT
-                )
-            ) AS material_number,
-
-            TRIM(
-                CAST(
-                    m.{plant_identifier}
-                    AS TEXT
-                )
-            ) AS plant
-
-        FROM material_overview m
-
-        WHERE m.{material_identifier}
-              IS NOT NULL
-
-          AND m.{plant_identifier}
-              IS NOT NULL
-
-          AND TRIM(
-                CAST(
-                    m.{material_identifier}
-                    AS TEXT
-                )
-              ) <> ''
-
-          AND TRIM(
-                CAST(
-                    m.{plant_identifier}
-                    AS TEXT
-                )
-              ) <> ''
-
-          {missing_condition}
-
-        ORDER BY
-            material_number,
-            plant
-    """)
-
-    with engine.connect() as conn:
-
-        rows = conn.execute(
-            query
-        ).fetchall()
-
-    return [
-        (
-            str(row[0]),
-            str(row[1])
-        )
-        for row in rows
-    ]
-
-
-# ==========================================================
-# 25. SAVE MATERIAL PRICES TO CACHE
-# ==========================================================
-
-def save_material_price_batch(
-    price_results
-):
-
-    if not price_results:
-        return
-
-    query = text("""
-        INSERT INTO material_price_cache (
-            material_number,
-            plant,
-            unit_price,
-            valuation_type,
-            currency,
-            price_status,
-            last_updated
-        )
-        VALUES (
-            :material_number,
-            :plant,
-            :unit_price,
-            :valuation_type,
-            :currency,
-            :price_status,
-            :last_updated
-        )
-
-        ON CONFLICT (
-            material_number,
-            plant
-        )
-
-        DO UPDATE SET
-
-            unit_price =
-                EXCLUDED.unit_price,
-
-            valuation_type =
-                EXCLUDED.valuation_type,
-
-            currency =
-                EXCLUDED.currency,
-
-            price_status =
-                EXCLUDED.price_status,
-
-            last_updated =
-                EXCLUDED.last_updated
-    """)
-
-    with engine.begin() as conn:
-
-        conn.execute(
-            query,
-            price_results
-        )
-
-
-# ==========================================================
-# 26. POPULATE UNIT PRICE COLUMN
-# ==========================================================
-
-def restore_cached_material_prices():
-
-    if not table_exists(
-        "material_overview"
-    ):
-        return 0
-
-    ensure_material_price_column()
-
-    material_col, plant_col = (
-        get_material_columns()
-    )
-
-    if not material_col or not plant_col:
-
-        raise ValueError(
-            "Material number or plant "
-            "column not found."
-        )
-
-    material_identifier = (
-        quote_identifier(material_col)
-    )
-
-    plant_identifier = (
-        quote_identifier(plant_col)
-    )
-
-    query = text(f"""
-        UPDATE material_overview AS m
-
-        SET "Unit price" = (
-            SELECT c.unit_price
-            FROM material_price_cache c
-
-            WHERE c.material_number =
-                TRIM(
-                    CAST(
-                        m.{material_identifier}
-                        AS TEXT
-                    )
-                )
-
-              AND c.plant =
-                TRIM(
-                    CAST(
-                        m.{plant_identifier}
-                        AS TEXT
-                    )
-                )
-
-              AND c.price_status = 'Success'
-        )
-    """)
-
-    with engine.begin() as conn:
-
-        result = conn.execute(
-            query
-        )
-
-    return result.rowcount
-
-
-# ==========================================================
-# 27. REFRESH MATERIAL UNIT PRICES
-# ==========================================================
-
-def refresh_material_unit_prices(
-    token,
-    missing_only=False,
-    request_delay=PRICE_REQUEST_DELAY
-):
-
-    ensure_material_price_column()
-
-    targets = get_material_price_targets(
-        missing_only=missing_only
-    )
-
-    total = len(targets)
-
-    if total == 0:
-
-        restore_cached_material_prices()
-
-        st.info(
-            "No materials require price refresh."
-        )
-
-        return {
-            "total": 0,
-            "success": 0,
-            "missing": 0,
-            "failed": 0
-        }
-
-    progress = st.progress(0)
-
-    status = st.empty()
-
-    metrics_placeholder = st.empty()
-
-    success_count = 0
-    missing_count = 0
-    failed_count = 0
-
-    pending_results = []
-
-    start_time = time.monotonic()
-
     with create_api_session() as session:
 
-        for index, (
-            material_number,
-            plant
-        ) in enumerate(
-            targets,
-            start=1
+        for attempt in range(
+            PRICE_MAX_RETRIES + 1
         ):
-
-            status.info(
-                f"Material {index:,}/{total:,} | "
-                f"Material: {material_number} | "
-                f"Plant: {plant}"
-            )
 
             try:
 
-                price_result = fetch_material_price(
-                    session=session,
-                    material_number=material_number,
-                    plant=plant,
-                    token=token
+                response = session.get(
+                    MATERIAL_PRICE_ENDPOINT,
+                    headers=headers,
+                    params=params,
+                    timeout=(
+                        API_CONNECT_TIMEOUT,
+                        API_READ_TIMEOUT
+                    )
                 )
 
-                if (
-                    price_result["status"]
-                    == "Success"
-                ):
+                response.raise_for_status()
 
-                    success_count += 1
+                data = response.json()
 
-                else:
+                records = extract_price_records(data)
 
-                    missing_count += 1
+                selected = select_bloc_price(
+                    records,
+                    requested_plant=plant
+                )
 
-                pending_results.append({
+                if selected is None:
 
-                    "material_number": material_number,
+                    return {
+                        "material": str(material_number),
+                        "plant": str(plant or ""),
+                        "price": None,
+                        "currency": None,
+                        "valuation_type": None,
+                        "status": "No BLOC price"
+                    }
 
-                    "plant": plant,
-
-                    "unit_price": price_result[
-                        "unit_price"
-                    ],
-
-                    "valuation_type": price_result[
-                        "valuation_type"
-                    ],
-
-                    "currency": price_result[
-                        "currency"
-                    ],
-
-                    "price_status": price_result[
-                        "status"
-                    ],
-
-                    "last_updated": datetime.now(
-                        timezone.utc
-                    )
-                })
+                return {
+                    "material": str(material_number),
+                    "plant": str(plant or ""),
+                    "price": selected["price"],
+                    "currency": selected["currency"],
+                    "valuation_type": selected["valuation_type"],
+                    "status": "Found"
+                }
 
             except requests.exceptions.HTTPError as error:
 
@@ -2678,67 +2122,320 @@ def refresh_material_unit_prices(
                     else None
                 )
 
-                if status_code in (
-                    401,
-                    403
+                if status_code in (401, 403):
+                    raise
+
+                if status_code not in (
+                    408, 429, 500, 502, 503, 504
                 ):
+                    raise
 
-                    if pending_results:
+                last_error = error
 
-                        save_material_price_batch(
-                            pending_results
-                        )
+            except (
+                requests.exceptions.Timeout,
+                requests.exceptions.ConnectionError
+            ) as error:
 
-                    restore_cached_material_prices()
+                last_error = error
 
-                    raise RuntimeError(
-                        "Material Price Bearer Token "
-                        "is invalid or expired."
-                    ) from error
+            if attempt < PRICE_MAX_RETRIES:
 
-                failed_count += 1
-
-                logging.warning(
-                    "Price request failed for "
-                    "material %s plant %s: %s",
-                    material_number,
-                    plant,
-                    error
+                time.sleep(
+                    min(2 ** attempt, 8)
                 )
+
+    raise RuntimeError(
+        f"Price API failed for material "
+        f"{material_number}, plant {plant}: "
+        f"{last_error}"
+    )
+
+
+# ==========================================================
+# 25. GET UNIQUE MATERIALS FROM POSTGRESQL
+# ==========================================================
+
+def get_unique_materials():
+
+    table_name = "material_overview"
+
+    if not table_exists(table_name):
+        return pd.DataFrame()
+
+    material_col, plant_col = (
+        get_material_identification_columns()
+    )
+
+    if material_col is None:
+
+        raise ValueError(
+            "Material number column not found. "
+            "Configure SCEF_MATERIAL_NUMBER_COLUMN "
+            "in Streamlit Secrets."
+        )
+
+    if plant_col is None:
+
+        raise ValueError(
+            "Plant column not found. "
+            "Configure SCEF_MATERIAL_PLANT_COLUMN "
+            "in Streamlit Secrets."
+        )
+
+    material_q = quote_identifier(
+        material_col
+    )
+
+    plant_q = quote_identifier(
+        plant_col
+    )
+
+    query = text(f"""
+        SELECT DISTINCT
+            TRIM({material_q}::TEXT) AS material_number,
+            TRIM({plant_q}::TEXT) AS plant
+        FROM {quote_identifier(table_name)}
+        WHERE {material_q} IS NOT NULL
+          AND TRIM({material_q}::TEXT) <> ''
+          AND {plant_q} IS NOT NULL
+          AND TRIM({plant_q}::TEXT) <> ''
+        ORDER BY material_number, plant
+    """)
+
+    with engine.connect() as conn:
+
+        return pd.read_sql_query(
+            query,
+            conn
+        )
+
+
+# ==========================================================
+# 26. UPDATE MATERIAL PRICES IN POSTGRESQL
+# ==========================================================
+
+def update_material_prices_in_database(
+    price_results,
+    clear_missing=False
+):
+
+    if not price_results:
+        return 0
+
+    ensure_material_price_columns()
+
+    material_col, plant_col = (
+        get_material_identification_columns()
+    )
+
+    material_q = quote_identifier(material_col)
+    plant_q = quote_identifier(plant_col)
+
+    table_q = quote_identifier(
+        "material_overview"
+    )
+
+    price_q = quote_identifier(
+        UNIT_PRICE_COLUMN
+    )
+
+    currency_q = quote_identifier(
+        PRICE_CURRENCY_COLUMN
+    )
+
+    valuation_q = quote_identifier(
+        PRICE_VALUATION_COLUMN
+    )
+
+    updated_q = quote_identifier(
+        PRICE_UPDATED_COLUMN
+    )
+
+    update_query = text(f"""
+        UPDATE {table_q}
+        SET
+            {price_q} = :unit_price,
+            {currency_q} = :currency,
+            {valuation_q} = :valuation_type,
+            {updated_q} = :updated_at
+        WHERE TRIM({material_q}::TEXT)
+              = :material_number
+          AND TRIM({plant_q}::TEXT)
+              = :plant
+    """)
+
+    parameters = []
+
+    updated_at = datetime.now(
+        timezone.utc
+    )
+
+    for result in price_results:
+
+        if result["status"] == "Found":
+
+            parameters.append({
+                "unit_price": result["price"],
+                "currency": result["currency"],
+                "valuation_type": result["valuation_type"],
+                "updated_at": updated_at,
+                "material_number": result["material"],
+                "plant": result["plant"]
+            })
+
+        elif (
+            clear_missing
+            and result["status"] == "No BLOC price"
+        ):
+
+            parameters.append({
+                "unit_price": None,
+                "currency": None,
+                "valuation_type": None,
+                "updated_at": updated_at,
+                "material_number": result["material"],
+                "plant": result["plant"]
+            })
+
+    if not parameters:
+        return 0
+
+    updated_count = 0
+
+    for start in range(
+        0,
+        len(parameters),
+        PRICE_DB_BATCH_SIZE
+    ):
+
+        batch = parameters[
+            start:start + PRICE_DB_BATCH_SIZE
+        ]
+
+        with engine.begin() as conn:
+
+            result = conn.execute(
+                update_query,
+                batch
+            )
+
+            if result.rowcount > 0:
+                updated_count += result.rowcount
+
+    return updated_count
+
+
+# ==========================================================
+# 27. REFRESH ALL MATERIAL PRICES
+# ==========================================================
+
+def refresh_material_prices(
+    token,
+    workers=PRICE_API_WORKERS,
+    clear_missing=False
+):
+
+    materials_df = get_unique_materials()
+
+    if materials_df.empty:
+
+        raise ValueError(
+            "No materials found in Material Overview."
+        )
+
+    total_materials = len(materials_df)
+
+    progress = st.progress(0)
+    status = st.empty()
+
+    metrics = st.empty()
+
+    start_time = time.monotonic()
+
+    results = []
+
+    prices_found = 0
+    prices_missing = 0
+    api_errors = 0
+
+    completed = 0
+    pending_updates = []
+
+    material_records = materials_df.to_dict(
+        orient="records"
+    )
+
+    with ThreadPoolExecutor(
+        max_workers=int(workers)
+    ) as executor:
+
+        futures = {
+            executor.submit(
+                fetch_material_price,
+                row["material_number"],
+                row["plant"],
+                token
+            ): row
+            for row in material_records
+        }
+
+        for future in as_completed(futures):
+
+            row = futures[future]
+
+            try:
+
+                result = future.result()
 
             except Exception as error:
 
-                failed_count += 1
+                result = {
+                    "material": row["material_number"],
+                    "plant": row["plant"],
+                    "price": None,
+                    "currency": None,
+                    "valuation_type": None,
+                    "status": "API Error",
+                    "error": str(error)
+                }
 
-                logging.warning(
-                    "Price request failed for "
-                    "material %s plant %s: %s",
-                    material_number,
-                    plant,
-                    error
+            results.append(result)
+
+            if result["status"] == "Found":
+
+                prices_found += 1
+                pending_updates.append(result)
+
+            elif result["status"] == "No BLOC price":
+
+                prices_missing += 1
+
+                if clear_missing:
+                    pending_updates.append(result)
+
+            else:
+
+                api_errors += 1
+
+            completed += 1
+
+            # Save incrementally to avoid holding
+            # all database updates until the end.
+            if len(pending_updates) >= PRICE_DB_BATCH_SIZE:
+
+                update_material_prices_in_database(
+                    pending_updates,
+                    clear_missing=clear_missing
                 )
 
-            # ------------------------------------------
-            # PERIODIC DATABASE COMMIT
-            # ------------------------------------------
-
-            if (
-                len(pending_results)
-                >= PRICE_COMMIT_BATCH_SIZE
-            ):
-
-                save_material_price_batch(
-                    pending_results
-                )
-
-                pending_results = []
-
-            # ------------------------------------------
-            # PROGRESS
-            # ------------------------------------------
+                pending_updates = []
 
             progress.progress(
-                index / total
+                min(
+                    completed / total_materials,
+                    1.0
+                )
             )
 
             elapsed = max(
@@ -2746,174 +2443,154 @@ def refresh_material_unit_prices(
                 0.001
             )
 
-            with metrics_placeholder.container():
+            with metrics.container():
 
-                col1, col2, col3, col4 = (
-                    st.columns(4)
-                )
+                col1, col2, col3, col4 = st.columns(4)
 
                 col1.metric(
-                    "Processed",
-                    f"{index:,}/{total:,}"
+                    "Materials Processed",
+                    f"{completed:,} / {total_materials:,}"
                 )
 
                 col2.metric(
-                    "Prices Found",
-                    f"{success_count:,}"
+                    "BLOC Prices Found",
+                    f"{prices_found:,}"
                 )
 
                 col3.metric(
-                    "No Matching Price",
-                    f"{missing_count:,}"
+                    "Without BLOC Price",
+                    f"{prices_missing:,}"
                 )
 
                 col4.metric(
-                    "API Failures",
-                    f"{failed_count:,}"
+                    "API Errors",
+                    f"{api_errors:,}"
                 )
 
-            if request_delay > 0:
+            status.info(
+                f"Price extraction: {completed:,} "
+                f"of {total_materials:,} materials | "
+                f"{completed / elapsed:,.1f} requests/sec"
+            )
 
-                time.sleep(
-                    request_delay
-                )
+    if pending_updates:
 
-    # ----------------------------------------------
-    # SAVE REMAINING RESULTS
-    # ----------------------------------------------
-
-    if pending_results:
-
-        save_material_price_batch(
-            pending_results
+        update_material_prices_in_database(
+            pending_updates,
+            clear_missing=clear_missing
         )
 
-    # ----------------------------------------------
-    # UPDATE MATERIAL OVERVIEW
-    # ----------------------------------------------
-
-    restore_cached_material_prices()
-
-    elapsed = (
-        time.monotonic() - start_time
+    extraction_complete = (
+        api_errors == 0
     )
 
-    status.success(
-        "Material price refresh completed. "
-        f"{success_count:,} prices found "
-        f"in {elapsed:,.1f} seconds."
-    )
+    with engine.begin() as conn:
+
+        conn.execute(
+            text("""
+                INSERT INTO material_price_history (
+                    refresh_time,
+                    total_materials,
+                    prices_found,
+                    prices_missing,
+                    api_errors,
+                    extraction_complete
+                )
+                VALUES (
+                    :refresh_time,
+                    :total_materials,
+                    :prices_found,
+                    :prices_missing,
+                    :api_errors,
+                    :extraction_complete
+                )
+            """),
+            {
+                "refresh_time": datetime.now(
+                    timezone.utc
+                ),
+                "total_materials": total_materials,
+                "prices_found": prices_found,
+                "prices_missing": prices_missing,
+                "api_errors": api_errors,
+                "extraction_complete": extraction_complete
+            }
+        )
+
+    elapsed = time.monotonic() - start_time
+
+    if api_errors:
+
+        status.warning(
+            f"Price refresh completed with "
+            f"{api_errors:,} API errors. "
+            "Previously saved prices for failed "
+            "requests were preserved."
+        )
+
+    else:
+
+        status.success(
+            f"Price refresh completed in "
+            f"{elapsed:,.1f} seconds."
+        )
 
     return {
-
-        "total": total,
-
-        "success": success_count,
-
-        "missing": missing_count,
-
-        "failed": failed_count
+        "total": total_materials,
+        "found": prices_found,
+        "missing": prices_missing,
+        "errors": api_errors,
+        "results": results
     }
 
 
 # ==========================================================
-# 28. MATERIAL PRICE STATISTICS
+# 28. MATERIAL PRICE DATABASE STATISTICS
 # ==========================================================
 
 def get_material_price_statistics():
 
-    if not table_exists(
-        "material_overview"
-    ):
+    if not table_exists("material_overview"):
 
         return {
             "total": 0,
             "priced": 0,
-            "missing": 0
+            "missing": 0,
+            "bloc": 0
         }
 
-    ensure_material_price_column()
+    ensure_material_price_columns()
 
-    query = text("""
+    query = text(f"""
         SELECT
             COUNT(*) AS total,
-
-            COUNT("Unit price") AS priced,
-
-            COUNT(*) - COUNT("Unit price")
-                AS missing
-
-        FROM material_overview
+            COUNT({quote_identifier(UNIT_PRICE_COLUMN)})
+                AS priced,
+            COUNT(*) -
+            COUNT({quote_identifier(UNIT_PRICE_COLUMN)})
+                AS missing,
+            COUNT(*) FILTER (
+                WHERE UPPER(
+                    {quote_identifier(PRICE_VALUATION_COLUMN)}
+                ) LIKE 'BLOC-%'
+            ) AS bloc
+        FROM {quote_identifier("material_overview")}
     """)
 
     with engine.connect() as conn:
 
-        row = conn.execute(
-            query
-        ).fetchone()
+        row = conn.execute(query).fetchone()
 
     return {
-
         "total": int(row[0] or 0),
-
         "priced": int(row[1] or 0),
-
-        "missing": int(row[2] or 0)
+        "missing": int(row[2] or 0),
+        "bloc": int(row[3] or 0)
     }
 
 
 # ==========================================================
-# 29. MATERIAL PRICE DIAGNOSTICS
-# ==========================================================
-
-def get_material_price_cache_overview():
-
-    query = text("""
-        SELECT
-            price_status,
-            COUNT(*) AS total
-        FROM material_price_cache
-        GROUP BY price_status
-        ORDER BY total DESC
-    """)
-
-    with engine.connect() as conn:
-
-        return pd.read_sql_query(
-            query,
-            conn
-        )
-
-
-def get_material_price_cache_sample():
-
-    query = text("""
-        SELECT
-            material_number AS "Material Number",
-            plant AS "Plant",
-            unit_price AS "Unit price",
-            valuation_type AS "Valuation Type",
-            currency AS "Currency",
-            price_status AS "Status",
-            last_updated AS "Last Updated"
-
-        FROM material_price_cache
-
-        ORDER BY last_updated DESC
-
-        LIMIT 1000
-    """)
-
-    with engine.connect() as conn:
-
-        return pd.read_sql_query(
-            query,
-            conn
-        )
-
-
-# ==========================================================
-# 30. CSV EXPORT
+# 29. CSV EXPORT
 # ==========================================================
 
 def export_database_to_csv(
@@ -2927,12 +2604,10 @@ def export_database_to_csv(
     if not table_exists(table_name):
         return None
 
-    where_clause, params = (
-        build_sql_filter(
-            table_name,
-            search_term,
-            recommendation
-        )
+    where_clause, params = build_sql_filter(
+        table_name,
+        search_term,
+        recommendation
     )
 
     temp_file = tempfile.NamedTemporaryFile(
@@ -2963,13 +2638,9 @@ def export_database_to_csv(
                 params
             )
 
-            writer = csv.writer(
-                temp_file
-            )
+            writer = csv.writer(temp_file)
 
-            writer.writerow(
-                result.keys()
-            )
+            writer.writerow(result.keys())
 
             while True:
 
@@ -2980,9 +2651,7 @@ def export_database_to_csv(
                 if not rows:
                     break
 
-                writer.writerows(
-                    rows
-                )
+                writer.writerows(rows)
 
         temp_file.close()
 
@@ -2999,7 +2668,7 @@ def export_database_to_csv(
 
 
 # ==========================================================
-# 31. NAVIGATION
+# 30. NAVIGATION
 # ==========================================================
 
 active_tab = st.segmented_control(
@@ -3015,75 +2684,82 @@ active_tab = st.segmented_control(
 if active_tab is None:
     active_tab = "Tracking WO"
 
-cfg = CONFIG[
-    active_tab
-]
+cfg = CONFIG[active_tab]
 
-st.header(
-    cfg["title"]
-)
+st.header(cfg["title"])
 
 
 # ==========================================================
-# 32. ACTIVE API CONFIGURATION
+# 31. ACTIVE API CONFIGURATION
 # ==========================================================
 
 api_url = cfg["endpoint"]
-
 origin_url = ORIGIN_URL
-
 country = COUNTRY
-
 table_name = cfg["table"]
 
-auth_token = get_api_token(
-    cfg
-)
+auth_token = get_api_token(cfg)
 
-material_price_token = (
-    get_material_price_token()
-)
+material_price_token = get_material_price_token()
 
 
 # ==========================================================
-# 33. SIDEBAR
+# 32. SIDEBAR
 # ==========================================================
 
 with st.sidebar:
 
-    st.header(
-        "Refresh Data"
-    )
+    st.header("Refresh Data")
 
-    st.subheader(
-        "API Authentication"
-    )
+    st.subheader("API Authentication")
 
     if auth_token:
 
         st.success(
-            "Bearer Token Configured"
+            "Main API Bearer Token Configured"
         )
 
     else:
 
         st.error(
-            "Bearer Token Not Configured"
+            "Main API Bearer Token Not Configured"
         )
 
-    st.caption(
-        f"Configure {cfg['token_secret']} "
-        "in Streamlit Secrets."
-    )
+        st.caption(
+            f"Configure {cfg['token_secret']} "
+            "in Streamlit Secrets."
+        )
+
+    if active_tab == "Material Overview":
+
+        st.divider()
+
+        st.subheader("Material Price API")
+
+        if material_price_token:
+
+            st.success(
+                "Material Price Bearer Token Configured"
+            )
+
+        else:
+
+            st.error(
+                "Material Price Bearer Token Not Configured"
+            )
+
+            st.caption(
+                "Configure "
+                "SCEF_MATERIAL_PRICE_BEARER_TOKEN "
+                "in Streamlit Secrets."
+            )
 
     st.divider()
 
     apply_filter = st.checkbox(
         "Apply Default Filter",
         value=False,
-        disabled=(
-            cfg["default_filter"] is None
-        ),
+        disabled=cfg["default_filter"] is None,
         key=f"filter_{active_tab}"
     )
 
@@ -3099,10 +2775,10 @@ with st.sidebar:
     if active_tab == "Tracking WO":
 
         st.caption(
-            "Tracking WO allows requests "
-            "up to 10,000 records. "
-            "Batch size is automatically "
-            "reduced if the API times out."
+            "Tracking WO allows requests up to "
+            "10,000 records. The application "
+            "automatically reduces batch size "
+            "if the API times out."
         )
 
     max_pages = st.number_input(
@@ -3127,94 +2803,13 @@ with st.sidebar:
         cfg["button"],
         type="primary",
         use_container_width=True,
-        disabled=not bool(
-            auth_token
-        ),
+        disabled=not bool(auth_token),
         key=f"refresh_{active_tab}"
     )
 
-    # ======================================================
-    # MATERIAL PRICE CONTROLS
-    # ======================================================
-
-    refresh_prices = False
-    missing_prices_only = False
-
-    if active_tab == "Material Overview":
-
-        st.divider()
-
-        st.subheader(
-            "💰 Material Unit Prices"
-        )
-
-        if material_price_token:
-
-            st.success(
-                "Material Price Token Configured"
-            )
-
-        else:
-
-            st.error(
-                "Material Price Token Missing"
-            )
-
-        st.caption(
-            "Secret: "
-            "SCEF_MATERIAL_PRICE_BEARER_TOKEN"
-        )
-
-        st.caption(
-            "Endpoint: "
-            "/api/v1/material/material-price"
-        )
-
-        st.caption(
-            "Accepted valuation types: "
-            "BLOC-* and BLOCK-*"
-        )
-
-        missing_prices_only = st.checkbox(
-            "Refresh only materials without "
-            "a successful cached price",
-            value=True,
-            key="missing_prices_only"
-        )
-
-        price_delay = st.slider(
-            "Delay Between Price Requests (sec)",
-            min_value=0.0,
-            max_value=2.0,
-            value=PRICE_REQUEST_DELAY,
-            step=0.05,
-            key="price_request_delay"
-        )
-
-        refresh_prices = st.button(
-            "💰 Refresh Unit Prices",
-            type="primary",
-            use_container_width=True,
-            disabled=(
-                not bool(material_price_token)
-                or not table_exists(
-                    "material_overview"
-                )
-            ),
-            key="refresh_material_prices"
-        )
-
-        st.caption(
-            "Unit prices are saved permanently "
-            "in PostgreSQL and restored after "
-            "future Material Overview refreshes."
-        )
-
     st.divider()
 
-    st.subheader(
-        "Database Information"
-    )
+    st.subheader("Database Information")
 
     st.metric(
         "Database Size",
@@ -3232,7 +2827,7 @@ with st.sidebar:
 
 
 # ==========================================================
-# 34. REFRESH MAIN DATABASE
+# 33. REFRESH DATABASE
 # ==========================================================
 
 if refresh_data:
@@ -3247,10 +2842,7 @@ if refresh_data:
 
         filters = []
 
-        if (
-            apply_filter
-            and cfg["default_filter"]
-        ):
+        if apply_filter and cfg["default_filter"]:
 
             filters = [
                 cfg["default_filter"]
@@ -3281,9 +2873,18 @@ if refresh_data:
                 )
 
             st.success(
-                f"{total_saved:,} records "
-                "successfully saved to PostgreSQL."
+                f"{total_saved:,} records successfully "
+                "saved to PostgreSQL."
             )
+
+            if active_tab == "Material Overview":
+
+                st.info(
+                    "Material Overview refreshed. "
+                    "Existing matching material prices "
+                    "were preserved. Use Refresh Unit "
+                    "Prices to retrieve current prices."
+                )
 
         except requests.exceptions.HTTPError as error:
 
@@ -3293,10 +2894,7 @@ if refresh_data:
                 else None
             )
 
-            if status_code in (
-                401,
-                403
-            ):
+            if status_code in (401, 403):
 
                 st.error(
                     "Authentication failed. "
@@ -3306,13 +2904,12 @@ if refresh_data:
             else:
 
                 st.error(
-                    "API request failed. "
+                    f"API request failed. "
                     f"HTTP status: {status_code}"
                 )
 
             st.info(
-                "Previously saved records "
-                "were preserved."
+                "Previously saved records were preserved."
             )
 
         except Exception as error:
@@ -3322,101 +2919,226 @@ if refresh_data:
             )
 
             st.info(
-                "Previously saved records "
-                "were preserved."
+                "Previously saved records were preserved."
             )
 
 
 # ==========================================================
-# 35. REFRESH MATERIAL PRICES
+# 34. MATERIAL PRICE REFRESH SECTION
 # ==========================================================
 
 if (
     active_tab == "Material Overview"
-    and refresh_prices
+    and table_exists("material_overview")
 ):
 
-    if not material_price_token:
+    ensure_material_price_columns()
 
-        st.error(
-            "Material Price Bearer Token "
-            "not configured."
+    st.divider()
+
+    st.subheader(
+        "💰 Material Unit Price Integration"
+    )
+
+    st.caption(
+        "Retrieve material prices from the SCEF "
+        "Material Price API. Only valuation types "
+        "starting with BLOC- are considered."
+    )
+
+    price_stats = (
+        get_material_price_statistics()
+    )
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric(
+        "Total Material Records",
+        f"{price_stats['total']:,}"
+    )
+
+    col2.metric(
+        "Records With Unit Price",
+        f"{price_stats['priced']:,}"
+    )
+
+    col3.metric(
+        "Records Without Price",
+        f"{price_stats['missing']:,}"
+    )
+
+    col4.metric(
+        "BLOC Valuation Records",
+        f"{price_stats['bloc']:,}"
+    )
+
+    last_price_refresh = (
+        get_last_price_refresh()
+    )
+
+    if last_price_refresh:
+
+        st.caption(
+            "Last successful price refresh (UTC): "
+            f"{last_price_refresh[0]}"
         )
 
-    else:
+    st.divider()
+
+    col_settings1, col_settings2 = st.columns(2)
+
+    with col_settings1:
+
+        price_workers = st.slider(
+            "Parallel Price API Requests",
+            min_value=1,
+            max_value=10,
+            value=PRICE_API_WORKERS,
+            step=1,
+            help=(
+                "Lower this value if the SCEF "
+                "API becomes slow or returns HTTP 429."
+            )
+        )
+
+    with col_settings2:
+
+        clear_missing_prices = st.checkbox(
+            "Clear prices when no BLOC valuation exists",
+            value=False,
+            help=(
+                "When disabled, previously saved prices "
+                "are preserved if the API does not return "
+                "a BLOC valuation."
+            )
+        )
+
+    refresh_prices = st.button(
+        "💰 Refresh Unit Prices",
+        type="primary",
+        use_container_width=True,
+        disabled=not bool(material_price_token)
+    )
+
+    if refresh_prices:
 
         try:
 
             with st.spinner(
-                "Retrieving material unit prices..."
+                "Retrieving BLOC material prices..."
             ):
 
-                price_summary = (
-                    refresh_material_unit_prices(
-                        token=material_price_token,
-                        missing_only=missing_prices_only,
-                        request_delay=price_delay
-                    )
+                price_summary = refresh_material_prices(
+                    token=material_price_token,
+                    workers=price_workers,
+                    clear_missing=clear_missing_prices
                 )
 
             st.success(
-                "Material price update completed."
+                f"{price_summary['found']:,} material "
+                "prices retrieved successfully."
             )
 
-            col1, col2, col3 = (
-                st.columns(3)
-            )
-
-            col1.metric(
-                "Prices Retrieved",
-                f"{price_summary['success']:,}"
-            )
-
-            col2.metric(
-                "No Matching Price",
-                f"{price_summary['missing']:,}"
-            )
-
-            col3.metric(
-                "API Failures",
-                f"{price_summary['failed']:,}"
-            )
-
-            if price_summary["failed"] > 0:
+            if price_summary["missing"]:
 
                 st.warning(
-                    "Some price requests failed. "
-                    "Run the refresh again."
+                    f"{price_summary['missing']:,} "
+                    "materials have no matching "
+                    "BLOC valuation price."
+                )
+
+            if price_summary["errors"]:
+
+                st.error(
+                    f"{price_summary['errors']:,} "
+                    "material price requests failed."
+                )
+
+            # Store errors for review.
+            error_results = [
+                result
+                for result in price_summary["results"]
+                if result["status"] == "API Error"
+            ]
+
+            if error_results:
+
+                st.subheader(
+                    "Material Price API Errors"
+                )
+
+                st.dataframe(
+                    pd.DataFrame(error_results),
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+            # Show a small preview of retrieved prices.
+            found_results = [
+                result
+                for result in price_summary["results"]
+                if result["status"] == "Found"
+            ]
+
+            if found_results:
+
+                st.subheader(
+                    "Retrieved BLOC Prices"
+                )
+
+                preview_df = pd.DataFrame(
+                    found_results[:1000]
+                )
+
+                st.dataframe(
+                    preview_df,
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+        except requests.exceptions.HTTPError as error:
+
+            status_code = (
+                error.response.status_code
+                if error.response is not None
+                else None
+            )
+
+            if status_code in (401, 403):
+
+                st.error(
+                    "Material Price API authentication failed. "
+                    "Check SCEF_MATERIAL_PRICE_BEARER_TOKEN."
+                )
+
+            else:
+
+                st.error(
+                    f"Material Price API failed: "
+                    f"HTTP {status_code}"
                 )
 
         except Exception as error:
 
             st.error(
-                "Material price refresh failed: "
+                f"Material price extraction failed: "
                 f"{error}"
             )
 
-            st.info(
-                "Previously saved prices "
-                "were preserved."
-            )
-
 
 # ==========================================================
-# 36. DATABASE OVERVIEW
+# 35. DATABASE OVERVIEW
 # ==========================================================
 
-if table_exists(
-    table_name
-):
+if table_exists(table_name):
 
     total_records = count_database_records(
         table_name
     )
 
     st.success(
-        f"{total_records:,} records "
-        "available in PostgreSQL."
+        f"{total_records:,} records available "
+        "in PostgreSQL."
     )
 
     last_refresh = get_last_refresh(
@@ -3431,98 +3153,12 @@ if table_exists(
         )
 
     # ======================================================
-    # 37. MATERIAL PRICE OVERVIEW
+    # 36. SEARCH AND FILTER
     # ======================================================
 
-    if active_tab == "Material Overview":
+    st.subheader("Search Database")
 
-        st.divider()
-
-        st.subheader(
-            "💰 Material Price Overview"
-        )
-
-        price_stats = (
-            get_material_price_statistics()
-        )
-
-        col1, col2, col3 = (
-            st.columns(3)
-        )
-
-        col1.metric(
-            "Total Material Records",
-            f"{price_stats['total']:,}"
-        )
-
-        col2.metric(
-            "Records With Unit Price",
-            f"{price_stats['priced']:,}"
-        )
-
-        col3.metric(
-            "Records Without Unit Price",
-            f"{price_stats['missing']:,}"
-        )
-
-        if price_stats["total"] > 0:
-
-            completion_rate = (
-                price_stats["priced"]
-                / price_stats["total"]
-            )
-
-            st.progress(
-                completion_rate
-            )
-
-            st.caption(
-                "Material price coverage: "
-                f"{completion_rate:.1%}"
-            )
-
-        with st.expander(
-            "Material Price Cache Details"
-        ):
-
-            cache_overview = (
-                get_material_price_cache_overview()
-            )
-
-            if not cache_overview.empty:
-
-                st.dataframe(
-                    cache_overview,
-                    use_container_width=True,
-                    hide_index=True
-                )
-
-            cache_sample = (
-                get_material_price_cache_sample()
-            )
-
-            if not cache_sample.empty:
-
-                st.dataframe(
-                    cache_sample,
-                    use_container_width=True,
-                    hide_index=True,
-                    height=350
-                )
-
-    # ======================================================
-    # 38. SEARCH AND FILTER
-    # ======================================================
-
-    st.divider()
-
-    st.subheader(
-        "Search Database"
-    )
-
-    col_search, col_filter = (
-        st.columns([3, 1])
-    )
+    col_search, col_filter = st.columns([3, 1])
 
     with col_search:
 
@@ -3541,10 +3177,8 @@ if table_exists(
 
         if active_tab == "MRP Review":
 
-            options = (
-                get_recommendation_options(
-                    table_name
-                )
+            options = get_recommendation_options(
+                table_name
             )
 
             recommendation = st.selectbox(
@@ -3554,15 +3188,13 @@ if table_exists(
             )
 
     # ======================================================
-    # 39. FILTERED RECORD COUNT
+    # 37. FILTERED RECORD COUNT
     # ======================================================
 
-    filtered_count = (
-        count_database_records(
-            table_name,
-            search_term,
-            recommendation
-        )
+    filtered_count = count_database_records(
+        table_name,
+        search_term,
+        recommendation
     )
 
     columns = get_table_columns(
@@ -3570,12 +3202,10 @@ if table_exists(
     )
 
     # ======================================================
-    # 40. KPI METRICS
+    # 38. KPI METRICS
     # ======================================================
 
-    col1, col2, col3 = (
-        st.columns(3)
-    )
+    col1, col2, col3 = st.columns(3)
 
     col1.metric(
         "Total Records",
@@ -3589,8 +3219,7 @@ if table_exists(
 
     col3.metric(
         "Total Columns",
-        len(columns)
-        - (
+        len(columns) - (
             1
             if "_scef_row_id" in columns
             else 0
@@ -3600,12 +3229,10 @@ if table_exists(
     st.divider()
 
     # ======================================================
-    # 41. DATABASE PAGINATION
+    # 39. DATABASE PAGINATION
     # ======================================================
 
-    st.subheader(
-        "Database Records"
-    )
+    st.subheader("Database Records")
 
     total_pages = max(
         1,
@@ -3614,13 +3241,8 @@ if table_exists(
         )
     )
 
-    page_key = (
-        f"page_{active_tab}"
-    )
-
-    filter_key = (
-        f"last_filter_{active_tab}"
-    )
+    page_key = f"page_{active_tab}"
+    filter_key = f"last_filter_{active_tab}"
 
     current_filter = (
         search_term,
@@ -3628,34 +3250,25 @@ if table_exists(
     )
 
     if (
-        st.session_state.get(
-            filter_key
-        )
+        st.session_state.get(filter_key)
         != current_filter
     ):
 
-        st.session_state[
-            filter_key
-        ] = current_filter
+        st.session_state[filter_key] = (
+            current_filter
+        )
 
-        st.session_state[
-            page_key
-        ] = 1
+        st.session_state[page_key] = 1
 
     if page_key not in st.session_state:
 
-        st.session_state[
-            page_key
-        ] = 1
+        st.session_state[page_key] = 1
 
-    if (
-        st.session_state[page_key]
-        > total_pages
-    ):
+    if st.session_state[page_key] > total_pages:
 
-        st.session_state[
-            page_key
-        ] = total_pages
+        st.session_state[page_key] = (
+            total_pages
+        )
 
     page_number = st.number_input(
         "Page Number",
@@ -3678,49 +3291,27 @@ if table_exists(
         errors="ignore"
     )
 
-    # Put Unit price near Material Number
-    # in Material Overview.
+    # ======================================================
+    # 40. UNIT PRICE DISPLAY FORMATTING
+    # ======================================================
+
+    column_config = {}
 
     if (
         active_tab == "Material Overview"
-        and "Unit price" in page_df.columns
+        and UNIT_PRICE_COLUMN in page_df.columns
     ):
 
-        material_col, plant_col = (
-            get_material_columns()
-        )
-
-        ordered_columns = list(
-            page_df.columns
-        )
-
-        ordered_columns.remove(
-            "Unit price"
-        )
-
-        if (
-            material_col
-            and material_col in ordered_columns
-        ):
-
-            position = (
-                ordered_columns.index(
-                    material_col
-                ) + 1
+        column_config[UNIT_PRICE_COLUMN] = (
+            st.column_config.NumberColumn(
+                "Unit price",
+                help=(
+                    "Material unit price from BLOC- "
+                    "valuation type."
+                ),
+                format="%.2f"
             )
-
-        else:
-
-            position = 0
-
-        ordered_columns.insert(
-            position,
-            "Unit price"
         )
-
-        page_df = page_df[
-            ordered_columns
-        ]
 
     st.caption(
         f"Page {page_number:,} "
@@ -3728,43 +3319,16 @@ if table_exists(
         f"{filtered_count:,} matching records"
     )
 
-    if (
-        active_tab == "Material Overview"
-        and "Unit price" in page_df.columns
-    ):
-
-        st.dataframe(
-            page_df,
-            use_container_width=True,
-            height=650,
-            hide_index=True,
-            column_config={
-                "Unit price": (
-                    st.column_config.NumberColumn(
-                        "Unit price",
-                        help=(
-                            "Selected BLOC-/BLOCK- "
-                            "valuation price. "
-                            "Check source currency "
-                            "in the price cache."
-                        ),
-                        format="%.2f"
-                    )
-                )
-            }
-        )
-
-    else:
-
-        st.dataframe(
-            page_df,
-            use_container_width=True,
-            height=650,
-            hide_index=True
-        )
+    st.dataframe(
+        page_df,
+        use_container_width=True,
+        height=650,
+        hide_index=True,
+        column_config=column_config
+    )
 
     # ======================================================
-    # 42. CSV EXPORT
+    # 41. CSV EXPORT
     # ======================================================
 
     st.divider()
@@ -3796,10 +3360,8 @@ if table_exists(
                     )
                 )
 
-            old_path = (
-                st.session_state.get(
-                    export_key
-                )
+            old_path = st.session_state.get(
+                export_key
             )
 
             if (
@@ -3808,13 +3370,11 @@ if table_exists(
                 and os.path.exists(old_path)
             ):
 
-                os.remove(
-                    old_path
-                )
+                os.remove(old_path)
 
-            st.session_state[
-                export_key
-            ] = csv_path
+            st.session_state[export_key] = (
+                csv_path
+            )
 
             st.session_state[
                 f"export_filter_{active_tab}"
@@ -3855,25 +3415,18 @@ if table_exists(
         )
 
         st.caption(
-            "Prepared CSV size: "
+            f"Prepared CSV size: "
             f"{csv_size / (1024 * 1024):.2f} MB"
         )
 
-        if csv_size <= (
-            20 * 1024 * 1024
-        ):
+        if csv_size <= 20 * 1024 * 1024:
 
-            with open(
-                csv_path,
-                "rb"
-            ) as csv_file:
+            with open(csv_path, "rb") as csv_file:
 
                 st.download_button(
                     "📥 Download Filtered CSV",
                     data=csv_file.read(),
-                    file_name=(
-                        f"{table_name}.csv"
-                    ),
+                    file_name=f"{table_name}.csv",
                     mime="text/csv",
                     use_container_width=True,
                     key=f"download_csv_{active_tab}"
@@ -3895,6 +3448,5 @@ else:
 
     st.info(
         "Configure the appropriate Bearer Token "
-        "in Streamlit Secrets and refresh "
-        "the dataset."
+        "in Streamlit Secrets and refresh the dataset."
     )
