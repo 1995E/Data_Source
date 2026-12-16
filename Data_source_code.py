@@ -1,1179 +1,1476 @@
-import streamlit as st
-import pandas as pd
-import psycopg2
-from psycopg2.pool import ThreadedConnectionPool
-from psycopg2.extras import execute_values, Json
-from openpyxl import load_workbook
-from contextlib import contextmanager
-from datetime import datetime
-from io import BytesIO
-import math
-import time
-import json
+import os
 import re
+import csv
+import json
+import time
+import tempfile
+import uuid
+import math
 
-# ============================================================
-# 1. STREAMLIT CONFIGURATION
-# ============================================================
+from datetime import datetime, timezone
+
+import pandas as pd
+import requests
+import streamlit as st
+
+from sqlalchemy import (
+    create_engine,
+    text,
+    inspect
+)
+from sqlalchemy.engine import URL
+
+
+# ==========================================================
+# 1. PAGE CONFIGURATION
+# ==========================================================
 
 st.set_page_config(
-    page_title="Inventory & Maintenance Database", 
+    page_title="SCEF Extractor",
     page_icon="📊",
-    layout="wide",
-    initial_sidebar_state="expanded"
+    layout="wide"
 )
 
-st.markdown("""
-<style>
-    .block-container {
-        padding-top: 1.5rem;
-        padding-bottom: 2rem;
-    }
 
-    div[data-testid="stMetric"] {
-        background-color: rgba(128, 128, 128, 0.08);
-        padding: 15px;
-        border-radius: 10px;
-        border: 1px solid rgba(128, 128, 128, 0.15);
-    }
+# ==========================================================
+# 2. DATABASE CONFIGURATION
+# ==========================================================
 
-    div[data-testid="stTabs"] button {
-        font-weight: 600;
-    }
+# Both Streamlit applications must use the same
+# PostgreSQL DATABASE_URL.
+#
+# Configure DATABASE_URL in Streamlit Cloud Secrets.
+#
+# Example:
+#
+# DATABASE_URL = "postgresql+psycopg2://..."
+#
+# Do not hardcode production credentials.
 
-    .main-title {
-        font-size: 28px;
-        font-weight: 700;
-        margin-bottom: 5px;
-    }
+DATABASE_URL = st.secrets["DATABASE_URL"]
 
-    .subtitle {
-        color: gray;
-        font-size: 14px;
-        margin-bottom: 20px;
-    }
-</style>
-""", unsafe_allow_html=True)
+PAGE_SIZE = 1000
+DB_BATCH_SIZE = 2000
+CSV_BATCH_SIZE = 5000
 
 
-# ============================================================
-# 2. DATASET CONFIGURATION
-# ============================================================
+@st.cache_resource
+def get_engine():
 
-DATASETS = {
-    "tracking_wo": {
-        "title": "Tracking WO",
-        "icon": "🔧",
-        "description": "Work Order Tracking Database"
+    return create_engine(
+        DATABASE_URL,
+        pool_pre_ping=True,
+        pool_recycle=1800,
+        pool_size=3,
+        max_overflow=2,
+        connect_args={
+            "connect_timeout": 30
+        }
+    )
+
+
+engine = get_engine()
+
+
+# ==========================================================
+# 3. API CONFIGURATION
+# ==========================================================
+
+ORIGIN_URL = (
+    "https://azrpscefappgwst.scef.iasp.tgscloud.net"
+)
+
+COUNTRY = "Angola"
+
+CONFIG = {
+
+    "Material Overview": {
+
+        "title": "SCEF Material Overview",
+
+        "endpoint": (
+            "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+            "/api/v1/material/availability-on-stock"
+        ),
+
+        "table": "material_overview",
+
+        "button": "Refresh Materials",
+
+        "default_filter": {
+            "name": "Availability status",
+            "selected": [
+                "At stock mini",
+                "Missing",
+                "OK"
+            ],
+            "currentlyShown": 100
+        }
     },
 
-    "material_plant": {
-        "title": "Material Overview per Plant",
-        "icon": "📦",
-        "description": "Material Stock and Plant Database"
-    },
+    "MRP Review": {
 
-    "material_price": {
-        "title": "Material Overview per Price and Valuation Type",
-        "icon": "💰",
-        "description": "Material Price and Valuation Database"
-    },
+        "title": "SCEF Planned Orders",
 
-    "tracking_pr": {
-        "title": "Tracking PR",
-        "icon": "📝",
-        "description": "Purchase Requisition Tracking Database"
-    },
+        "endpoint": (
+            "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+            "/api/v1/mrp/list"
+        ),
 
-    "tracking_po": {
-        "title": "Tracking PO",
-        "icon": "🚚",
-        "description": "Purchase Order Tracking Database"
+        "table": "planned_orders",
+
+        "button": "Refresh Planned Orders",
+
+        "default_filter": {
+            "name": "Planned Order Status",
+            "selected": ["Opened"],
+            "currentlyShown": 100
+        }
     }
 }
 
-BATCH_SIZE = 1000
-DEFAULT_PAGE_SIZE = 100
-MAX_PAGE_SIZE = 1000
+
+# ==========================================================
+# 4. SESSION STATE
+# ==========================================================
+
+if "auth_token" not in st.session_state:
+    st.session_state.auth_token = ""
 
 
-# ============================================================
-# 3. DATABASE CONNECTION
-# ============================================================
+# ==========================================================
+# 5. DATABASE UTILITY FUNCTIONS
+# ==========================================================
 
-@st.cache_resource(show_spinner=False)
-def get_connection_pool(database_url):
-
-    return ThreadedConnectionPool(
-        minconn=1,
-        maxconn=5,
-        dsn=database_url,
-        connect_timeout=15,
-        application_name="streamlit_inventory_dashboard"
-    )
+ALLOWED_TABLES = {
+    "material_overview",
+    "planned_orders"
+}
 
 
-@contextmanager
-def database_connection():
+def validate_table_name(table_name):
 
-    pool = get_connection_pool(
-        st.secrets["DATABASE_URL"]
-    )
+    if table_name not in ALLOWED_TABLES:
 
-    conn = pool.getconn()
-
-    try:
-        yield conn
-
-    finally:
-        # Ensure that no abandoned transaction remains.
-        if not conn.closed:
-            conn.rollback()
-
-        pool.putconn(conn)
-
-
-# ============================================================
-# 4. DATABASE INITIALIZATION
-# ============================================================
-
-@st.cache_resource(show_spinner=False)
-def initialize_database(database_url):
-
-    pool = get_connection_pool(database_url)
-    conn = pool.getconn()
-
-    try:
-
-        with conn.cursor() as cur:
-
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS datasets (
-                    dataset_key TEXT PRIMARY KEY,
-                    dataset_name TEXT NOT NULL,
-                    file_name TEXT,
-                    total_rows BIGINT DEFAULT 0,
-                    columns_json JSONB DEFAULT '[]'::jsonb,
-                    uploaded_at TIMESTAMPTZ,
-                    created_at TIMESTAMPTZ DEFAULT NOW()
-                )
-            """)
-
-            cur.execute("""
-                CREATE TABLE IF NOT EXISTS dataset_records (
-                    dataset_key TEXT NOT NULL,
-                    row_number BIGINT NOT NULL,
-                    row_data JSONB NOT NULL,
-
-                    PRIMARY KEY (
-                        dataset_key,
-                        row_number
-                    ),
-
-                    FOREIGN KEY (dataset_key)
-                    REFERENCES datasets(dataset_key)
-                    ON DELETE CASCADE
-                )
-            """)
-
-            cur.execute("""
-                CREATE INDEX IF NOT EXISTS
-                idx_dataset_records_dataset
-                ON dataset_records(dataset_key)
-            """)
-
-            for key, config in DATASETS.items():
-
-                cur.execute("""
-                    INSERT INTO datasets (
-                        dataset_key,
-                        dataset_name
-                    )
-                    VALUES (%s, %s)
-                    ON CONFLICT (dataset_key)
-                    DO UPDATE SET
-                        dataset_name = EXCLUDED.dataset_name
-                """, (
-                    key,
-                    config["title"]
-                ))
-
-        conn.commit()
-        return True
-
-    except Exception:
-        conn.rollback()
-        raise
-
-    finally:
-        pool.putconn(conn)
-
-
-# ============================================================
-# 5. DATABASE METADATA
-# ============================================================
-
-def get_dataset_metadata(dataset_key):
-
-    with database_connection() as conn:
-
-        with conn.cursor() as cur:
-
-            cur.execute("""
-                SELECT
-                    dataset_name,
-                    file_name,
-                    total_rows,
-                    columns_json,
-                    uploaded_at
-                FROM datasets
-                WHERE dataset_key = %s
-            """, (dataset_key,))
-
-            result = cur.fetchone()
-
-    if not result:
-        return None
-
-    return {
-        "dataset_name": result[0],
-        "file_name": result[1],
-        "total_rows": result[2],
-        "columns": result[3] or [],
-        "uploaded_at": result[4]
-    }
-
-
-def get_all_metadata():
-
-    with database_connection() as conn:
-
-        query = """
-            SELECT
-                dataset_key,
-                dataset_name,
-                file_name,
-                total_rows,
-                uploaded_at
-            FROM datasets
-            ORDER BY dataset_name
-        """
-
-        return pd.read_sql_query(
-            query,
-            conn
+        raise ValueError(
+            f"Invalid database table: {table_name}"
         )
 
-
-# ============================================================
-# 6. EXCEL PROCESSING
-# ============================================================
-
-def normalize_value(value):
-
-    if value is None:
-        return None
-
-    if isinstance(value, (datetime, pd.Timestamp)):
-        return value.isoformat()
-
-    if isinstance(value, (int, float, str, bool)):
-        return value
-
-    return str(value)
+    return table_name
 
 
-def normalize_headers(headers):
+def quote_identifier(identifier):
 
-    result = []
-    used = set()
+    return '"' + identifier.replace('"', '""') + '"'
 
-    for index, header in enumerate(headers):
 
-        if header is None or str(header).strip() == "":
-            name = f"Column_{index + 1}"
-        else:
-            name = str(header).strip()
+def table_exists(table_name):
 
-        original_name = name
-        counter = 2
+    validate_table_name(table_name)
 
-        while name in used:
-            name = f"{original_name}_{counter}"
-            counter += 1
+    return inspect(engine).has_table(table_name)
 
-        used.add(name)
-        result.append(name)
+
+def get_table_columns(table_name):
+
+    validate_table_name(table_name)
+
+    if not table_exists(table_name):
+        return []
+
+    inspector = inspect(engine)
+
+    columns = inspector.get_columns(table_name)
+
+    return [
+        col["name"]
+        for col in columns
+    ]
+
+
+def get_database_size():
+
+    query = text("""
+        SELECT
+            pg_database_size(current_database())
+    """)
+
+    with engine.connect() as conn:
+
+        size_bytes = conn.execute(query).scalar()
+
+    return float(size_bytes or 0) / (1024 * 1024)
+
+
+# ==========================================================
+# 6. INITIALIZE DATABASE
+# ==========================================================
+
+def initialize_database():
+
+    with engine.begin() as conn:
+
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS refresh_history (
+                id BIGSERIAL PRIMARY KEY,
+                table_name TEXT,
+                refresh_time TIMESTAMPTZ,
+                total_records BIGINT,
+                pages_fetched INTEGER,
+                extraction_complete BOOLEAN
+            )
+        """))
+
+
+initialize_database()
+
+
+# ==========================================================
+# 7. REFRESH HISTORY
+# ==========================================================
+
+def get_last_refresh(table_name):
+
+    validate_table_name(table_name)
+
+    query = text("""
+        SELECT
+            refresh_time,
+            total_records
+        FROM refresh_history
+        WHERE table_name = :table_name
+          AND extraction_complete = TRUE
+        ORDER BY id DESC
+        LIMIT 1
+    """)
+
+    with engine.connect() as conn:
+
+        result = conn.execute(
+            query,
+            {"table_name": table_name}
+        ).fetchone()
 
     return result
 
 
-def read_excel_batches(uploaded_file, batch_size=1000):
+# ==========================================================
+# 8. SQL FILTERING
+# ==========================================================
 
-    uploaded_file.seek(0)
-
-    workbook = load_workbook(
-        filename=uploaded_file,
-        read_only=True,
-        data_only=True
-    )
-
-    try:
-
-        worksheet = workbook.active
-
-        rows = worksheet.iter_rows(values_only=True)
-
-        try:
-            headers = normalize_headers(next(rows))
-        except StopIteration:
-            raise ValueError("The Excel worksheet is empty.")
-
-        yield ("headers", headers)
-
-        batch = []
-        row_number = 0
-
-        for row in rows:
-
-            if not row or all(value is None for value in row):
-                continue
-
-            row_number += 1
-
-            record = {
-                headers[index]: normalize_value(
-                    row[index] if index < len(row) else None
-                )
-                for index in range(len(headers))
-            }
-
-            batch.append((
-                row_number,
-                Json(record)
-            ))
-
-            if len(batch) >= batch_size:
-
-                yield ("batch", batch)
-
-                batch = []
-
-        if batch:
-            yield ("batch", batch)
-
-    finally:
-        workbook.close()
-
-
-# ============================================================
-# 7. SAVE EXCEL DATA TO POSTGRESQL
-# ============================================================
-
-def save_excel_to_database(
-    uploaded_file,
-    dataset_key,
-    progress_bar,
-    status_text
+def build_sql_filter(
+    table_name,
+    search_term="",
+    recommendation="All"
 ):
 
-    start_time = time.time()
+    validate_table_name(table_name)
 
-    total_rows = 0
-    headers = []
+    columns = get_table_columns(table_name)
 
-    with database_connection() as conn:
+    conditions = []
+    params = {}
 
-        try:
+    # ------------------------------------------------------
+    # GLOBAL SEARCH
+    # ------------------------------------------------------
 
-            with conn.cursor() as cur:
+    if search_term and search_term.strip():
 
-                # Serialize replacements of the same dataset.
-                cur.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
-                    (dataset_key,)
-                )
+        search_conditions = []
 
-                # Remove previous records.
-                # The transaction remains uncommitted until
-                # the entire new file is successfully inserted.
-                cur.execute("""
-                    DELETE FROM dataset_records
-                    WHERE dataset_key = %s
-                """, (dataset_key,))
-
-                for item_type, content in read_excel_batches(
-                    uploaded_file,
-                    BATCH_SIZE
-                ):
-
-                    if item_type == "headers":
-
-                        headers = content
-                        continue
-
-                    batch = content
-
-                    values = [
-                        (
-                            dataset_key,
-                            row_number,
-                            row_data
-                        )
-                        for row_number, row_data in batch
-                    ]
-
-                    execute_values(
-                        cur,
-                        """
-                        INSERT INTO dataset_records (
-                            dataset_key,
-                            row_number,
-                            row_data
-                        )
-                        VALUES %s
-                        """,
-                        values,
-                        page_size=BATCH_SIZE
-                    )
-
-                    total_rows += len(batch)
-
-                    status_text.text(
-                        f"Saving records: {total_rows:,}"
-                    )
-
-                    # Indeterminate progress for Excel files
-                    # because row count is not known in advance.
-                    progress_bar.progress(
-                        min(
-                            0.95,
-                            0.05 + 0.90 * (
-                                1 - math.exp(-total_rows / 50000)
-                            )
-                        )
-                    )
-
-                cur.execute("""
-                    UPDATE datasets
-                    SET
-                        file_name = %s,
-                        total_rows = %s,
-                        columns_json = %s,
-                        uploaded_at = NOW()
-                    WHERE dataset_key = %s
-                """, (
-                    uploaded_file.name,
-                    total_rows,
-                    Json(headers),
-                    dataset_key
-                ))
-
-            conn.commit()
-
-            progress_bar.progress(1.0)
-
-            return {
-                "rows": total_rows,
-                "columns": len(headers),
-                "duration": round(
-                    time.time() - start_time,
-                    2
-                )
-            }
-
-        except Exception:
-            conn.rollback()
-            raise
-
-
-# ============================================================
-# 8. PAGINATED DATA RETRIEVAL
-# ============================================================
-
-def get_filtered_record_count(
-    dataset_key,
-    search_text="",
-    filter_column=None,
-    filter_value=""
-):
-
-    conditions = [
-        "dataset_key = %s"
-    ]
-
-    parameters = [
-        dataset_key
-    ]
-
-    if search_text:
-
-        conditions.append(
-            "row_data::text ILIKE %s"
+        escaped_search = (
+            search_term.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
         )
 
-        parameters.append(
-            f"%{search_text}%"
-        )
+        for col in columns:
 
-    if filter_column and filter_value:
+            quoted_col = quote_identifier(col)
 
-        conditions.append(
-            "row_data ->> %s ILIKE %s"
-        )
-
-        parameters.extend([
-            filter_column,
-            f"%{filter_value}%"
-        ])
-
-    where_clause = " AND ".join(conditions)
-
-    query = f"""
-        SELECT COUNT(*)
-        FROM dataset_records
-        WHERE {where_clause}
-    """
-
-    with database_connection() as conn:
-
-        with conn.cursor() as cur:
-
-            cur.execute(
-                query,
-                parameters
+            search_conditions.append(
+                f"CAST({quoted_col} AS TEXT) "
+                "ILIKE :search ESCAPE '\\'"
             )
 
-            return cur.fetchone()[0]
+        if search_conditions:
+
+            conditions.append(
+                "(" + " OR ".join(search_conditions) + ")"
+            )
+
+            params["search"] = (
+                f"%{escaped_search}%"
+            )
+
+    # ------------------------------------------------------
+    # RECOMMENDATION FILTER
+    # ------------------------------------------------------
+
+    if recommendation != "All":
+
+        rec_cols = [
+            col
+            for col in columns
+            if "recommend" in col.lower()
+        ]
+
+        if rec_cols:
+
+            rec_col = quote_identifier(rec_cols[0])
+
+            conditions.append(
+                f"CAST({rec_col} AS TEXT) = :recommendation"
+            )
+
+            params["recommendation"] = recommendation
+
+    # ------------------------------------------------------
+    # BUILD WHERE CLAUSE
+    # ------------------------------------------------------
+
+    where_clause = ""
+
+    if conditions:
+
+        where_clause = (
+            " WHERE " + " AND ".join(conditions)
+        )
+
+    return where_clause, params
 
 
-def load_database_page(
-    dataset_key,
-    columns,
-    page=1,
-    page_size=100,
-    search_text="",
-    filter_column=None,
-    filter_value=""
+# ==========================================================
+# 9. COUNT DATABASE RECORDS
+# ==========================================================
+
+def count_database_records(
+    table_name,
+    search_term="",
+    recommendation="All"
 ):
 
-    page = max(1, int(page))
+    validate_table_name(table_name)
+
+    if not table_exists(table_name):
+        return 0
+
+    where_clause, params = build_sql_filter(
+        table_name,
+        search_term,
+        recommendation
+    )
+
+    query = text(f"""
+        SELECT COUNT(*)
+        FROM {quote_identifier(table_name)}
+        {where_clause}
+    """)
+
+    with engine.connect() as conn:
+
+        result = conn.execute(
+            query,
+            params
+        ).scalar()
+
+    return int(result or 0)
+
+
+# ==========================================================
+# 10. SQL PAGINATION
+# ==========================================================
+
+def load_database_page(
+    table_name,
+    page_number=1,
+    page_size=1000,
+    search_term="",
+    recommendation="All"
+):
+
+    validate_table_name(table_name)
+
+    if not table_exists(table_name):
+        return pd.DataFrame()
+
+    page_number = max(1, int(page_number))
 
     page_size = max(
         1,
-        min(int(page_size), MAX_PAGE_SIZE)
+        min(int(page_size), 5000)
     )
 
-    offset = (page - 1) * page_size
+    offset = (page_number - 1) * page_size
 
-    conditions = [
-        "dataset_key = %s"
+    where_clause, params = build_sql_filter(
+        table_name,
+        search_term,
+        recommendation
+    )
+
+    params["limit"] = page_size
+    params["offset"] = offset
+
+    query = text(f"""
+        SELECT *
+        FROM {quote_identifier(table_name)}
+        {where_clause}
+        ORDER BY _scef_row_id
+        LIMIT :limit
+        OFFSET :offset
+    """)
+
+    with engine.connect() as conn:
+
+        df = pd.read_sql_query(
+            query,
+            conn,
+            params=params
+        )
+
+    return df
+
+
+# ==========================================================
+# 11. RECOMMENDATION OPTIONS
+# ==========================================================
+
+def get_recommendation_options(table_name):
+
+    validate_table_name(table_name)
+
+    if not table_exists(table_name):
+        return ["All"]
+
+    columns = get_table_columns(table_name)
+
+    rec_cols = [
+        col
+        for col in columns
+        if "recommend" in col.lower()
     ]
 
-    parameters = [
-        dataset_key
+    if not rec_cols:
+        return ["All"]
+
+    rec_col = quote_identifier(rec_cols[0])
+
+    query = text(f"""
+        SELECT DISTINCT
+            CAST({rec_col} AS TEXT) AS recommendation
+        FROM {quote_identifier(table_name)}
+        WHERE {rec_col} IS NOT NULL
+        ORDER BY recommendation
+    """)
+
+    with engine.connect() as conn:
+
+        rows = conn.execute(query).fetchall()
+
+    options = [
+        row[0]
+        for row in rows
+        if row[0] is not None
     ]
 
-    if search_text:
+    return ["All"] + options
 
-        conditions.append(
-            "row_data::text ILIKE %s"
+
+# ==========================================================
+# 12. API AUTHENTICATION
+# ==========================================================
+
+def build_headers(token, origin):
+
+    origin = origin.strip().rstrip("/")
+
+    return {
+
+        "Authorization": f"Bearer {token.strip()}",
+
+        "Accept": "application/json, text/plain, */*",
+
+        "Content-Type": "application/json",
+
+        "Origin": origin,
+
+        "Referer": f"{origin}/",
+
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        )
+    }
+
+
+# ==========================================================
+# 13. API RESPONSE PARSER
+# ==========================================================
+
+def extract_api_items(data):
+
+    if isinstance(data, list):
+        return data
+
+    if isinstance(data, dict):
+
+        for key in [
+            "items",
+            "data",
+            "results"
+        ]:
+
+            value = data.get(key)
+
+            if isinstance(value, list):
+                return value
+
+            if isinstance(value, dict):
+
+                for nested_key in [
+                    "items",
+                    "results",
+                    "records"
+                ]:
+
+                    nested = value.get(nested_key)
+
+                    if isinstance(nested, list):
+                        return nested
+
+    raise ValueError(
+        "Unexpected API response format."
+    )
+
+
+# ==========================================================
+# 14. NORMALIZE API RECORDS
+# ==========================================================
+
+def normalize_api_batch(items):
+
+    df = pd.DataFrame(items)
+
+    if df.empty:
+        return df
+
+    for col in df.columns:
+
+        df[col] = df[col].map(
+            lambda value: json.dumps(value)
+            if isinstance(value, (dict, list))
+            else value
         )
 
-        parameters.append(
-            f"%{search_text}%"
-        )
+    # Store extracted values as text to avoid
+    # type conflicts between API pages.
+    #
+    # This also preserves leading zeros in
+    # material numbers and other identifiers.
 
-    if filter_column and filter_value:
+    for col in df.columns:
 
-        conditions.append(
-            "row_data ->> %s ILIKE %s"
-        )
-
-        parameters.extend([
-            filter_column,
-            f"%{filter_value}%"
-        ])
-
-    where_clause = " AND ".join(conditions)
-
-    query = f"""
-        SELECT
-            row_number,
-            row_data
-        FROM dataset_records
-        WHERE {where_clause}
-        ORDER BY row_number
-        LIMIT %s
-        OFFSET %s
-    """
-
-    parameters.extend([
-        page_size,
-        offset
-    ])
-
-    with database_connection() as conn:
-
-        with conn.cursor() as cur:
-
-            cur.execute(
-                query,
-                parameters
+        df[col] = df[col].map(
+            lambda value: (
+                None
+                if value is None
+                else str(value)
             )
-
-            records = cur.fetchall()
-
-    if not records:
-
-        return pd.DataFrame(
-            columns=["Row"] + columns
         )
 
-    data = []
+    return df
 
-    for row_number, row_data in records:
 
-        record = {
-            "Row": row_number
-        }
+# ==========================================================
+# 15. API EXTRACTION TO POSTGRESQL
+# ==========================================================
 
-        record.update(row_data)
+def fetch_and_save_to_postgresql(
+    url,
+    headers,
+    country,
+    filters,
+    page_size,
+    page_limit,
+    delay,
+    table_name
+):
 
-        data.append(record)
+    validate_table_name(table_name)
 
-    df = pd.DataFrame(data)
-
-    ordered_columns = [
-        "Row"
-    ] + [
-        column
-        for column in columns
-        if column in df.columns
-    ]
-
-    return df.reindex(
-        columns=ordered_columns
+    staging_table = (
+        f"_staging_{table_name}_"
+        f"{uuid.uuid4().hex[:12]}"
     )
 
+    offset = 0
+    pages = 0
+    total_records = 0
 
-# ============================================================
-# 9. DELETE DATASET CONTENT
-# ============================================================
+    extraction_complete = False
+    staging_created = False
 
-def clear_dataset(dataset_key):
+    all_columns = []
 
-    with database_connection() as conn:
-
-        try:
-
-            with conn.cursor() as cur:
-
-                cur.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
-                    (dataset_key,)
-                )
-
-                cur.execute("""
-                    DELETE FROM dataset_records
-                    WHERE dataset_key = %s
-                """, (dataset_key,))
-
-                cur.execute("""
-                    UPDATE datasets
-                    SET
-                        file_name = NULL,
-                        total_rows = 0,
-                        columns_json = '[]'::jsonb,
-                        uploaded_at = NULL
-                    WHERE dataset_key = %s
-                """, (dataset_key,))
-
-            conn.commit()
-
-        except Exception:
-            conn.rollback()
-            raise
-
-
-# ============================================================
-# 10. SIDEBAR
-# ============================================================
-
-with st.sidebar:
-
-    st.title("📊 Data Management")
-
-    st.caption(
-        "Inventory & Maintenance Database"
-    )
-
-    st.divider()
-
-    st.subheader("Database Connection")
+    progress = st.progress(0)
+    status = st.empty()
 
     try:
 
-        database_url = st.secrets["DATABASE_URL"]
+        with requests.Session() as session:
 
-        initialize_database(database_url)
+            while True:
 
-        st.success("PostgreSQL connected")
+                if page_limit > 0 and pages >= page_limit:
+                    break
 
-    except Exception as error:
+                payload = {
 
-        st.error(
-            "Database connection failed. "
-            "Check DATABASE_URL in Streamlit Secrets."
+                    "apiName": None,
+
+                    "count": int(page_size),
+
+                    "country": country,
+
+                    "currentFilters": filters,
+
+                    "offset": offset,
+
+                    "sortColumn": None,
+
+                    "sortDirection": None,
+
+                    "viewName": None
+                }
+
+                response = session.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=120
+                )
+
+                response.raise_for_status()
+
+                data = response.json()
+
+                items = extract_api_items(data)
+
+                if not items:
+
+                    extraction_complete = True
+                    break
+
+                if not all(
+                    isinstance(item, dict)
+                    for item in items
+                ):
+
+                    raise ValueError(
+                        "API returned invalid records."
+                    )
+
+                batch_df = normalize_api_batch(items)
+
+                # ------------------------------------------
+                # CREATE STAGING TABLE
+                # ------------------------------------------
+
+                if not staging_created:
+
+                    all_columns = list(batch_df.columns)
+
+                    if not all_columns:
+                        raise ValueError(
+                            "API returned records without columns."
+                        )
+
+                    if "_scef_row_id" in all_columns:
+                        raise ValueError(
+                            "Reserved column name conflict: "
+                            "_scef_row_id"
+                        )
+
+                    column_definitions = ", ".join(
+                        f"{quote_identifier(col)} TEXT"
+                        for col in all_columns
+                    )
+
+                    with engine.begin() as conn:
+
+                        conn.execute(text(f"""
+                            CREATE TABLE
+                            {quote_identifier(staging_table)}
+                            (
+                                _scef_row_id BIGINT
+                                GENERATED ALWAYS AS IDENTITY
+                                PRIMARY KEY,
+                                {column_definitions}
+                            )
+                        """))
+
+                    staging_created = True
+
+                # ------------------------------------------
+                # SUPPORT NEW COLUMNS IN LATER PAGES
+                # ------------------------------------------
+
+                new_columns = [
+                    col
+                    for col in batch_df.columns
+                    if col not in all_columns
+                ]
+
+                if new_columns:
+
+                    with engine.begin() as conn:
+
+                        for col in new_columns:
+
+                            conn.execute(text(f"""
+                                ALTER TABLE
+                                {quote_identifier(staging_table)}
+                                ADD COLUMN
+                                {quote_identifier(col)} TEXT
+                            """))
+
+                    all_columns.extend(new_columns)
+
+                # ------------------------------------------
+                # WRITE BATCH TO POSTGRESQL
+                # ------------------------------------------
+
+                batch_df = batch_df.reindex(
+                    columns=all_columns
+                )
+
+                with engine.begin() as conn:
+
+                    batch_df.to_sql(
+                        staging_table,
+                        conn,
+                        if_exists="append",
+                        index=False,
+                        chunksize=DB_BATCH_SIZE,
+                        method="multi"
+                    )
+
+                batch_count = len(batch_df)
+
+                total_records += batch_count
+                pages += 1
+
+                status.text(
+                    f"Page {pages:,} | "
+                    f"Saved {total_records:,} records "
+                    "to PostgreSQL staging storage"
+                )
+
+                if page_limit > 0:
+
+                    progress_value = min(
+                        pages / page_limit,
+                        0.99
+                    )
+
+                else:
+
+                    progress_value = min(
+                        pages / (pages + 1),
+                        0.99
+                    )
+
+                progress.progress(progress_value)
+
+                if len(items) < page_size:
+
+                    extraction_complete = True
+                    break
+
+                offset += len(items)
+
+                del batch_df
+                del items
+                del data
+                del response
+
+                if delay > 0:
+                    time.sleep(delay)
+
+        # --------------------------------------------------
+        # VALIDATE EXTRACTION
+        # --------------------------------------------------
+
+        if total_records == 0:
+
+            raise ValueError(
+                "API returned zero records. "
+                "Existing database preserved."
+            )
+
+        if not extraction_complete:
+
+            raise ValueError(
+                f"Extraction stopped after {pages:,} pages. "
+                "Existing database preserved. "
+                "Set Max Pages to 0 for a complete refresh."
+            )
+
+        # --------------------------------------------------
+        # ATOMIC TABLE REPLACEMENT
+        # --------------------------------------------------
+
+        # Readers continue using the existing table until
+        # the replacement transaction commits.
+        #
+        # PostgreSQL transactional DDL protects the
+        # previous dataset if replacement fails.
+
+        with engine.begin() as conn:
+
+            # Serialize refreshes for the same dataset.
+
+            conn.execute(
+                text("""
+                    SELECT pg_advisory_xact_lock(
+                        hashtext(:table_name)
+                    )
+                """),
+                {"table_name": table_name}
+            )
+
+            conn.execute(text(f"""
+                DROP TABLE IF EXISTS
+                {quote_identifier(table_name)}
+            """))
+
+            conn.execute(text(f"""
+                ALTER TABLE
+                {quote_identifier(staging_table)}
+                RENAME TO
+                {quote_identifier(table_name)}
+            """))
+
+            conn.execute(
+                text("""
+                    INSERT INTO refresh_history (
+                        table_name,
+                        refresh_time,
+                        total_records,
+                        pages_fetched,
+                        extraction_complete
+                    )
+                    VALUES (
+                        :table_name,
+                        :refresh_time,
+                        :total_records,
+                        :pages_fetched,
+                        :extraction_complete
+                    )
+                """),
+                {
+                    "table_name": table_name,
+                    "refresh_time": datetime.now(
+                        timezone.utc
+                    ),
+                    "total_records": total_records,
+                    "pages_fetched": pages,
+                    "extraction_complete": True
+                }
+            )
+
+        progress.progress(1.0)
+
+        status.success(
+            f"Completed! {total_records:,} records "
+            "saved successfully."
         )
 
-        st.stop()
+        return total_records
+
+    except Exception:
+
+        # Remove temporary table after extraction failure.
+
+        if staging_created:
+
+            with engine.begin() as conn:
+
+                conn.execute(text(f"""
+                    DROP TABLE IF EXISTS
+                    {quote_identifier(staging_table)}
+                """))
+
+        raise
+
+
+# ==========================================================
+# 16. CSV EXPORT
+# ==========================================================
+
+def export_database_to_csv(
+    table_name,
+    search_term="",
+    recommendation="All"
+):
+
+    validate_table_name(table_name)
+
+    if not table_exists(table_name):
+        return None
+
+    where_clause, params = build_sql_filter(
+        table_name,
+        search_term,
+        recommendation
+    )
+
+    temp_file = tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8-sig",
+        newline="",
+        suffix=".csv",
+        delete=False
+    )
+
+    temp_path = temp_file.name
+
+    try:
+
+        query = text(f"""
+            SELECT *
+            FROM {quote_identifier(table_name)}
+            {where_clause}
+            ORDER BY _scef_row_id
+        """)
+
+        with engine.connect() as conn:
+
+            result = conn.execution_options(
+                stream_results=True
+            ).execute(
+                query,
+                params
+            )
+
+            writer = csv.writer(temp_file)
+
+            writer.writerow(result.keys())
+
+            while True:
+
+                rows = result.fetchmany(
+                    CSV_BATCH_SIZE
+                )
+
+                if not rows:
+                    break
+
+                writer.writerows(rows)
+
+        temp_file.close()
+
+        return temp_path
+
+    except Exception:
+
+        temp_file.close()
+
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+        raise
+
+
+# ==========================================================
+# 17. STREAMLIT NAVIGATION
+# ==========================================================
+
+active_tab = st.segmented_control(
+    "Navigation Tabs",
+    [
+        "Material Overview",
+        "MRP Review"
+    ],
+    default="Material Overview"
+)
+
+if active_tab is None:
+    active_tab = "Material Overview"
+
+cfg = CONFIG[active_tab]
+
+st.title(cfg["title"])
+
+
+# ==========================================================
+# 18. INTERNAL API PARAMETERS
+# ==========================================================
+
+api_url = cfg["endpoint"]
+
+origin_url = ORIGIN_URL
+
+country = COUNTRY
+
+table_name = cfg["table"]
+
+
+# ==========================================================
+# 19. SIDEBAR
+# ==========================================================
+
+with st.sidebar:
+
+    st.header("Refresh Data")
+
+    auth_token = st.text_input(
+        "Bearer Token",
+        type="password",
+        key="auth_token",
+        help=(
+            "Required only when fetching fresh data. "
+            "Saved records do not require authentication."
+        )
+    )
+
+    apply_filter = st.checkbox(
+        "Apply Default Filter",
+        value=False,
+        key=f"filter_{active_tab}"
+    )
+
+    batch_size = st.number_input(
+        "Rows per API Call",
+        min_value=100,
+        max_value=100000,
+        value=1000,
+        step=100,
+        key=f"batch_{active_tab}"
+    )
+
+    max_pages = st.number_input(
+        "Max Pages (0 = All)",
+        min_value=0,
+        max_value=100000,
+        value=0,
+        step=1,
+        key=f"pages_{active_tab}"
+    )
+
+    delay_sec = st.slider(
+        "Delay Between Calls (sec)",
+        min_value=0.0,
+        max_value=2.0,
+        value=0.2,
+        step=0.1,
+        key=f"delay_{active_tab}"
+    )
+
+    refresh_data = st.button(
+        cfg["button"],
+        type="primary",
+        use_container_width=True,
+        key=f"refresh_{active_tab}"
+    )
 
     st.divider()
 
-    st.subheader("Application Settings")
-
-    default_page_size = st.selectbox(
-        "Records per page",
-        [20000, 40000, 60000, 80000, 100000],
-        index=1
-    )
-
-    st.info(
-        "Excel data is stored in PostgreSQL. "
-        "You do not need to upload files again "
-        "after restarting the application."
-    )
-
-    if st.button(
-        "🔄 Refresh Database",
-        use_container_width=True
-    ):
-
-        st.rerun()
-
-
-# ============================================================
-# 11. MAIN DASHBOARD HEADER
-# ============================================================
-
-st.markdown(
-    '<div class="main-title">'
-    'Inventory & Maintenance Database'
-    '</div>',
-    unsafe_allow_html=True
-)
-
-st.markdown(
-    '<div class="subtitle">'
-    'Excel Data Integration | PostgreSQL Storage | '
-    'Inventory & Maintenance Management'
-    '</div>',
-    unsafe_allow_html=True
-)
-
-
-# ============================================================
-# 12. GLOBAL DATABASE STATISTICS
-# ============================================================
-
-metadata_df = get_all_metadata()
-
-total_records = int(
-    metadata_df["total_rows"].sum()
-)
-
-loaded_datasets = int(
-    (
-        metadata_df["total_rows"] > 0
-    ).sum()
-)
-
-col1, col2, col3 = st.columns(3)
-
-with col1:
+    st.subheader("Database Information")
 
     st.metric(
-        "Total Records",
-        f"{total_records:,}"
-    )
-
-with col2:
-
-    st.metric(
-        "Loaded Datasets",
-        f"{loaded_datasets}/5"
-    )
-
-with col3:
-
-    st.metric(
-        "Database",
-        "PostgreSQL"
-    )
-
-st.divider()
-
-
-# ============================================================
-# 13. DATASET TAB FUNCTION
-# ============================================================
-
-def render_dataset_tab(dataset_key, config):
-
-    st.subheader(
-        f"{config['icon']} {config['title']}"
+        "Database Size",
+        f"{get_database_size():.2f} MB"
     )
 
     st.caption(
-        config["description"]
+        "Database: Shared PostgreSQL"
     )
 
-    metadata = get_dataset_metadata(
-        dataset_key
+    st.caption(
+        "Material Overview and MRP Review "
+        "are accessible by other authorized "
+        "Streamlit applications."
     )
 
-    # --------------------------------------------------------
-    # DATASET INFORMATION
-    # --------------------------------------------------------
+    st.caption(
+        "Saved records are available without "
+        "a SCEF Bearer Token."
+    )
 
-    info_col1, info_col2, info_col3 = st.columns(3)
 
-    with info_col1:
+# ==========================================================
+# 20. REFRESH DATABASE
+# ==========================================================
 
-        st.metric(
-            "Stored Records",
-            f"{metadata['total_rows']:,}"
-        )
+if refresh_data:
 
-    with info_col2:
+    if not auth_token.strip():
 
-        st.metric(
-            "Columns",
-            len(metadata["columns"])
-        )
-
-    with info_col3:
-
-        last_update = metadata["uploaded_at"]
-
-        st.metric(
-            "Last Update",
-            last_update.strftime(
-                "%Y-%m-%d %H:%M"
-            ) if last_update else "Never"
-        )
-
-    st.divider()
-
-    # --------------------------------------------------------
-    # EXCEL UPLOAD
-    # --------------------------------------------------------
-
-    with st.expander(
-        "📤 Upload / Replace Excel Database",
-        expanded=metadata["total_rows"] == 0
-    ):
-
-        uploaded_file = st.file_uploader(
-            "Select Excel file",
-            type=["xlsx", "xlsm"],
-            key=f"upload_{dataset_key}"
-        )
-
-        if uploaded_file is not None:
-
-            st.write(
-                f"**File:** {uploaded_file.name}"
-            )
-
-            st.write(
-                f"**Size:** "
-                f"{uploaded_file.size / 1024 / 1024:.2f} MB"
-            )
-
-            if metadata["total_rows"] > 0:
-
-                st.warning(
-                    "Uploading this file will replace "
-                    "the existing records in this dataset."
-                )
-
-            confirm_replace = st.checkbox(
-                "Confirm database replacement",
-                value=metadata["total_rows"] == 0,
-                key=f"confirm_{dataset_key}"
-            )
-
-            if st.button(
-                "💾 Save Excel to Database",
-                type="primary",
-                disabled=not confirm_replace,
-                key=f"save_{dataset_key}"
-            ):
-
-                progress_bar = st.progress(0)
-
-                status_text = st.empty()
-
-                try:
-
-                    result = save_excel_to_database(
-                        uploaded_file,
-                        dataset_key,
-                        progress_bar,
-                        status_text
-                    )
-
-                    st.success(
-                        f"Successfully saved "
-                        f"{result['rows']:,} records "
-                        f"and {result['columns']} columns "
-                        f"in {result['duration']} seconds."
-                    )
-
-                    st.rerun()
-
-                except Exception as error:
-
-                    st.error(
-                        f"Upload failed: {error}"
-                    )
-
-                    st.info(
-                        "The previous database contents "
-                        "were preserved because the "
-                        "transaction was rolled back."
-                    )
-
-    # --------------------------------------------------------
-    # DATABASE VIEWER
-    # --------------------------------------------------------
-
-    st.subheader("🔎 Database Explorer")
-
-    if metadata["total_rows"] == 0:
-
-        st.info(
-            "No records are currently stored. "
-            "Upload an Excel file to begin."
-        )
-
-        return
-
-    columns = metadata["columns"]
-
-    # --------------------------------------------------------
-    # SEARCH AND FILTERS
-    # --------------------------------------------------------
-
-    search_col1, search_col2 = st.columns(2)
-
-    with search_col1:
-
-        search_text = st.text_input(
-            "Search across all columns",
-            placeholder="Enter keyword...",
-            key=f"search_{dataset_key}"
-        )
-
-    with search_col2:
-
-        filter_column = st.selectbox(
-            "Filter by column",
-            ["All Columns"] + columns,
-            key=f"filter_col_{dataset_key}"
-        )
-
-    filter_value = ""
-
-    if filter_column != "All Columns":
-
-        filter_value = st.text_input(
-            "Column contains",
-            key=f"filter_value_{dataset_key}"
+        st.error(
+            "Please provide a valid Bearer Token."
         )
 
     else:
 
-        filter_column = None
+        filters = []
 
-    # --------------------------------------------------------
-    # COUNT MATCHING RECORDS
-    # --------------------------------------------------------
+        if apply_filter:
 
-    with st.spinner("Loading database records..."):
+            filters = [
+                cfg["default_filter"]
+            ]
 
-        filtered_count = get_filtered_record_count(
-            dataset_key,
-            search_text,
-            filter_column,
-            filter_value
+        headers = build_headers(
+            token=auth_token,
+            origin=origin_url
         )
 
-    st.caption(
-        f"Showing results from "
-        f"{filtered_count:,} matching records."
+        try:
+
+            with st.spinner(
+                "Extracting and saving SCEF records..."
+            ):
+
+                total_saved = fetch_and_save_to_postgresql(
+                    url=api_url,
+                    headers=headers,
+                    country=country,
+                    filters=filters,
+                    page_size=int(batch_size),
+                    page_limit=int(max_pages),
+                    delay=delay_sec,
+                    table_name=table_name
+                )
+
+            st.success(
+                f"{total_saved:,} records successfully "
+                "saved to shared PostgreSQL."
+            )
+
+        except requests.exceptions.HTTPError as e:
+
+            status_code = (
+                e.response.status_code
+                if e.response is not None
+                else None
+            )
+
+            if status_code in (401, 403):
+
+                st.error(
+                    "Authentication or authorization failed. "
+                    "Please check your Bearer Token."
+                )
+
+            else:
+
+                st.error(
+                    f"API request failed: {e}"
+                )
+
+        except Exception as e:
+
+            st.error(
+                f"Error refreshing data: {e}"
+            )
+
+            st.info(
+                "Previously saved database records "
+                "have been preserved."
+            )
+
+
+# ==========================================================
+# 21. DATABASE RECORD COUNT
+# ==========================================================
+
+if table_exists(table_name):
+
+    total_records = count_database_records(
+        table_name
     )
 
-    # --------------------------------------------------------
-    # PAGINATION
-    # --------------------------------------------------------
+    st.success(
+        f"{total_records:,} records available "
+        "in the shared PostgreSQL database."
+    )
 
-    page_size = default_page_size
+    last_refresh = get_last_refresh(
+        table_name
+    )
+
+    if last_refresh:
+
+        st.caption(
+            "Last successful refresh (UTC): "
+            f"{last_refresh[0]}"
+        )
+
+    # ======================================================
+    # 22. SEARCH AND FILTER
+    # ======================================================
+
+    st.subheader("Search Database")
+
+    col_search, col_filter = st.columns([3, 1])
+
+    with col_search:
+
+        search_term = st.text_input(
+            "Search All Columns",
+            placeholder=(
+                "Material number, description, "
+                "plant, planned order..."
+            ),
+            key=f"search_{active_tab}"
+        )
+
+    recommendation = "All"
+
+    with col_filter:
+
+        if active_tab == "MRP Review":
+
+            options = get_recommendation_options(
+                table_name
+            )
+
+            recommendation = st.selectbox(
+                "Recommendation",
+                options,
+                key=f"recommendation_{active_tab}"
+            )
+
+    # ======================================================
+    # 23. FILTERED RECORD COUNT
+    # ======================================================
+
+    filtered_count = count_database_records(
+        table_name,
+        search_term,
+        recommendation
+    )
+
+    columns = get_table_columns(
+        table_name
+    )
+
+    # ======================================================
+    # 24. KPI METRICS
+    # ======================================================
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+
+        st.metric(
+            "Total Records",
+            f"{total_records:,}"
+        )
+
+    with col2:
+
+        st.metric(
+            "Filtered Records",
+            f"{filtered_count:,}"
+        )
+
+    with col3:
+
+        st.metric(
+            "Total Columns",
+            len(columns) - (
+                1 if "_scef_row_id" in columns else 0
+            )
+        )
+
+    st.divider()
+
+    # ======================================================
+    # 25. SQL PAGINATION
+    # ======================================================
+
+    st.subheader("Database Records")
 
     total_pages = max(
         1,
-        math.ceil(filtered_count / page_size)
+        math.ceil(filtered_count / PAGE_SIZE)
     )
 
-    page = st.number_input(
-        "Page",
+    page_key = f"page_{active_tab}"
+
+    filter_key = f"last_filter_{active_tab}"
+
+    current_filter = (
+        search_term,
+        recommendation
+    )
+
+    if st.session_state.get(filter_key) != current_filter:
+
+        st.session_state[filter_key] = current_filter
+
+        st.session_state[page_key] = 1
+
+    if page_key not in st.session_state:
+
+        st.session_state[page_key] = 1
+
+    if st.session_state[page_key] > total_pages:
+
+        st.session_state[page_key] = total_pages
+
+    page_number = st.number_input(
+        "Page Number",
         min_value=1,
         max_value=total_pages,
-        value=1,
         step=1,
-        key=f"page_{dataset_key}"
+        key=page_key
     )
 
-    # --------------------------------------------------------
-    # LOAD ONLY CURRENT PAGE
-    # --------------------------------------------------------
-
-    df = load_database_page(
-        dataset_key=dataset_key,
-        columns=columns,
-        page=page,
-        page_size=page_size,
-        search_text=search_text,
-        filter_column=filter_column,
-        filter_value=filter_value
+    page_df = load_database_page(
+        table_name=table_name,
+        page_number=page_number,
+        page_size=PAGE_SIZE,
+        search_term=search_term,
+        recommendation=recommendation
     )
 
-    # --------------------------------------------------------
-    # DISPLAY DATA
-    # --------------------------------------------------------
-
-    st.dataframe(
-        df,
-        use_container_width=True,
-        hide_index=True,
-        height=450
+    page_df = page_df.drop(
+        columns=["_scef_row_id"],
+        errors="ignore"
     )
 
     st.caption(
-        f"Page {page:,} of {total_pages:,} | "
-        f"{len(df):,} displayed records | "
+        f"Page {page_number:,} of {total_pages:,} | "
         f"{filtered_count:,} matching records"
     )
 
-    # --------------------------------------------------------
-    # DOWNLOAD CURRENT PAGE
-    # --------------------------------------------------------
+    st.dataframe(
+        page_df,
+        use_container_width=True,
+        height=650,
+        hide_index=True
+    )
 
-    download_col1, download_col2 = st.columns(2)
+    # ======================================================
+    # 26. CSV EXPORT
+    # ======================================================
 
-    with download_col1:
+    st.divider()
 
-        csv_data = df.to_csv(
-            index=False
-        ).encode("utf-8-sig")
+    st.subheader("Export Database Records")
 
-        st.download_button(
-            label="⬇️ Download Displayed Records",
-            data=csv_data,
-            file_name=f"{dataset_key}_page_{page}.csv",
-            mime="text/csv",
-            use_container_width=True,
-            key=f"download_{dataset_key}"
-        )
+    st.caption(
+        "CSV export processes the database in batches "
+        "without loading all records into a DataFrame."
+    )
 
-    with download_col2:
+    export_key = f"export_path_{active_tab}"
 
-        if st.button(
-            "🔄 Refresh Records",
-            use_container_width=True,
-            key=f"refresh_{dataset_key}"
-        ):
-
-            st.rerun()
-
-    # --------------------------------------------------------
-    # DATABASE MAINTENANCE
-    # --------------------------------------------------------
-
-    with st.expander(
-        "⚙️ Database Maintenance"
+    if st.button(
+        "Prepare Filtered CSV",
+        key=f"prepare_csv_{active_tab}"
     ):
 
-        st.warning(
-            "Clearing this dataset permanently removes "
-            "all its stored records."
-        )
+        try:
 
-        confirm_delete = st.checkbox(
-            "I confirm that I want to delete "
-            "this dataset's records",
-            key=f"delete_confirm_{dataset_key}"
-        )
+            with st.spinner(
+                "Preparing CSV export..."
+            ):
 
-        if st.button(
-            "🗑️ Clear Dataset",
-            disabled=not confirm_delete,
-            key=f"delete_{dataset_key}"
-        ):
-
-            try:
-
-                clear_dataset(dataset_key)
-
-                st.success(
-                    "Dataset cleared successfully."
+                csv_path = export_database_to_csv(
+                    table_name=table_name,
+                    search_term=search_term,
+                    recommendation=recommendation
                 )
 
-                st.rerun()
+            old_path = st.session_state.get(export_key)
 
-            except Exception as error:
+            if (
+                old_path
+                and old_path != csv_path
+                and os.path.exists(old_path)
+            ):
 
-                st.error(
-                    f"Deletion failed: {error}"
-                )
+                os.remove(old_path)
 
+            st.session_state[export_key] = csv_path
 
-# ============================================================
-# 14. CREATE FIVE INDEPENDENT TABS
-# ============================================================
+            st.session_state[
+                f"export_filter_{active_tab}"
+            ] = (
+                search_term,
+                recommendation
+            )
 
-tab_names = [
-    f"{config['icon']} {config['title']}"
-    for config in DATASETS.values()
-]
+            st.success(
+                "CSV export prepared successfully."
+            )
 
-tabs = st.tabs(
-    tab_names
-)
+        except Exception as e:
 
-for tab, (dataset_key, config) in zip(
-    tabs,
-    DATASETS.items()
-):
+            st.error(
+                f"CSV export failed: {e}"
+            )
 
-    with tab:
+    csv_path = st.session_state.get(export_key)
 
-        render_dataset_tab(
-            dataset_key,
-            config
+    export_filter = st.session_state.get(
+        f"export_filter_{active_tab}"
+    )
+
+    if (
+        csv_path
+        and os.path.exists(csv_path)
+        and export_filter == (
+            search_term,
+            recommendation
+        )
+    ):
+
+        csv_size = os.path.getsize(csv_path)
+
+        st.caption(
+            f"Prepared CSV size: "
+            f"{csv_size / (1024 * 1024):.2f} MB"
         )
 
+        if csv_size <= 20 * 1024 * 1024:
 
-# ============================================================
-# 15. FOOTER
-# ============================================================
+            with open(csv_path, "rb") as csv_file:
 
-st.divider()
+                st.download_button(
+                    "📥 Download Filtered CSV",
+                    data=csv_file.read(),
+                    file_name=f"{table_name}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                    key=f"download_csv_{active_tab}"
+                )
 
-st.caption(
-    "Inventory & Maintenance Database | "
-    "Streamlit + PostgreSQL | "
-    "Persistent Data Storage"
-)
+        else:
+
+            st.warning(
+                "CSV exceeds the 20 MB download threshold. "
+                "Use a dedicated authenticated download "
+                "service for large exports."
+            )
+
+else:
+
+    st.warning(
+        "No saved database records found."
+    )
+
+    st.info(
+        "Enter your Bearer Token in the sidebar "
+        "and refresh the dataset. "
+        "After extraction, saved records will be "
+        "available to authorized applications."
+    )
