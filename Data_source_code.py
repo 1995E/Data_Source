@@ -1,27 +1,52 @@
 # ============================================================
-# STREAMLIT MAINTENANCE & MATERIAL MANAGEMENT DASHBOARD
-# REST API + POSTGRESQL + OFFSET PAGINATION
+# MAINTENANCE & MATERIAL MANAGEMENT DASHBOARD
+# Streamlit + REST API + PostgreSQL
+#
+# FIXES:
+# - HTTP 401 / 403 authentication diagnostics
+# - Bearer token authentication
+# - Session cookie authentication
+# - API connection testing
+# - Correct offset/count pagination
+# - PostgreSQL persistence
+# - Dynamic filtering
+# - KPI dashboards
+# - CSV / Excel exports
 # ============================================================
 #
-# Install:
+# INSTALL:
+#
 # pip install streamlit pandas requests sqlalchemy psycopg2-binary openpyxl
 #
-# Streamlit secrets:
+# STREAMLIT SECRETS:
 #
 # DATABASE_URL = "postgresql+psycopg2://..."
+#
 # API_BASE_URL = "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+#
+# API_AUTH_TYPE = "Bearer"
+#
 # API_BEARER_TOKEN = ""
+#
 # API_COOKIE = ""
+#
 # API_COUNTRY = "Angola"
 #
-# Authentication must be authorized by the API provider.
+# Supported API_AUTH_TYPE values:
+# Bearer
+# Cookie
+# None
 #
+# Use only authorized API credentials.
 # ============================================================
+
 
 import io
 import json
 import hashlib
 import logging
+import threading
+
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -66,16 +91,20 @@ st.set_page_config(
 )
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+
+logger = logging.getLogger(
+    "maintenance_dashboard"
+)
 
 
 # ============================================================
-# 2. APPLICATION STYLING
+# 2. APPLICATION STYLE
 # ============================================================
 
 st.markdown(
     """
     <style>
+
     .block-container {
         padding-top: 1.5rem;
         padding-bottom: 2rem;
@@ -103,6 +132,7 @@ st.markdown(
         border-radius: 8px;
         font-weight: 600;
     }
+
     </style>
     """,
     unsafe_allow_html=True,
@@ -110,13 +140,16 @@ st.markdown(
 
 
 # ============================================================
-# 3. SECRETS
+# 3. STREAMLIT SECRETS
 # ============================================================
 
 def get_secret(name, default=None):
 
     try:
-        return st.secrets.get(name, default)
+        return st.secrets.get(
+            name,
+            default,
+        )
 
     except Exception:
         return default
@@ -131,6 +164,11 @@ API_BASE_URL = get_secret(
     "API_BASE_URL",
     "https://azrpscefappgwweb.scef.iasp.tgscloud.net",
 ).rstrip("/")
+
+API_AUTH_TYPE = get_secret(
+    "API_AUTH_TYPE",
+    "Bearer",
+)
 
 API_BEARER_TOKEN = get_secret(
     "API_BEARER_TOKEN",
@@ -157,7 +195,101 @@ DEFAULT_BATCH_SIZE = 100
 
 
 # ============================================================
-# 4. API PAYLOAD
+# 4. API AUTHENTICATION
+# ============================================================
+
+def get_auth_config():
+
+    """
+    Authentication configuration.
+
+    Credentials are loaded from Streamlit Secrets.
+
+    No credentials are displayed in the application.
+    """
+
+    auth_type = str(
+        API_AUTH_TYPE
+    ).strip().lower()
+
+    if auth_type == "bearer":
+
+        token = str(
+            API_BEARER_TOKEN
+        ).strip()
+
+        if not token:
+
+            raise RuntimeError(
+                "Bearer authentication is selected, "
+                "but API_BEARER_TOKEN is missing. "
+                "Configure it in Streamlit Secrets."
+            )
+
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
+
+        return {
+            "type": "Bearer",
+            "headers": {
+                "Authorization": f"Bearer {token}",
+            },
+        }
+
+    elif auth_type == "cookie":
+
+        cookie = str(
+            API_COOKIE
+        ).strip()
+
+        if not cookie:
+
+            raise RuntimeError(
+                "Cookie authentication is selected, "
+                "but API_COOKIE is missing. "
+                "Configure it in Streamlit Secrets."
+            )
+
+        return {
+            "type": "Cookie",
+            "headers": {
+                "Cookie": cookie,
+            },
+        }
+
+    elif auth_type == "none":
+
+        return {
+            "type": "None",
+            "headers": {},
+        }
+
+    else:
+
+        raise RuntimeError(
+            "Invalid API_AUTH_TYPE. "
+            "Use Bearer, Cookie, or None."
+        )
+
+
+def build_headers():
+
+    auth = get_auth_config()
+
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    }
+
+    headers.update(
+        auth["headers"]
+    )
+
+    return headers
+
+
+# ============================================================
+# 5. API PAYLOAD
 # ============================================================
 
 def default_payload():
@@ -175,7 +307,7 @@ def default_payload():
 
 
 # ============================================================
-# 5. MODULE CONFIGURATION
+# 6. MODULE CONFIGURATION
 # ============================================================
 
 MODULES = {
@@ -219,7 +351,7 @@ MODULES = {
 
 
 # ============================================================
-# 6. DATABASE MODEL
+# 7. DATABASE MODEL
 # ============================================================
 
 Base = declarative_base()
@@ -274,7 +406,7 @@ class DataRecord(Base):
 
 
 # ============================================================
-# 7. DATABASE CONNECTION
+# 8. DATABASE CONNECTION
 # ============================================================
 
 @st.cache_resource
@@ -283,7 +415,8 @@ def get_database():
     if not DATABASE_URL:
 
         raise RuntimeError(
-            "DATABASE_URL is missing from Streamlit secrets."
+            "DATABASE_URL is missing. "
+            "Configure PostgreSQL in Streamlit Secrets."
         )
 
     engine = create_engine(
@@ -298,7 +431,9 @@ def get_database():
         },
     )
 
-    Base.metadata.create_all(engine)
+    Base.metadata.create_all(
+        engine
+    )
 
     SessionLocal = sessionmaker(
         bind=engine,
@@ -309,7 +444,7 @@ def get_database():
 
 
 # ============================================================
-# 8. API SESSION
+# 9. API SESSION
 # ============================================================
 
 @st.cache_resource
@@ -362,28 +497,69 @@ def get_api_session():
 
 
 # ============================================================
-# 9. AUTHENTICATION HEADERS
+# 10. API ERROR HANDLING
 # ============================================================
 
-def build_headers():
+class APIAuthenticationError(Exception):
+    pass
 
-    headers = {}
 
-    if API_BEARER_TOKEN:
+class APIConnectionError(Exception):
+    pass
 
-        headers["Authorization"] = (
-            f"Bearer {API_BEARER_TOKEN}"
+
+def interpret_api_error(response):
+
+    status = response.status_code
+
+    if status == 401:
+
+        raise APIAuthenticationError(
+            "HTTP 401 - Unauthorized. "
+            "The API rejected the authentication credentials. "
+            "Check the token or session cookie, "
+            "its expiration, and the API authentication method."
         )
 
-    if API_COOKIE:
+    elif status == 403:
 
-        headers["Cookie"] = API_COOKIE
+        raise APIAuthenticationError(
+            "HTTP 403 - Forbidden. "
+            "The credentials may be valid, but the account "
+            "does not have permission to access this endpoint. "
+            "Check API permissions and corporate access policies."
+        )
 
-    return headers
+    elif status == 404:
+
+        raise APIConnectionError(
+            "HTTP 404 - API endpoint not found. "
+            "Verify the API URL."
+        )
+
+    elif status == 429:
+
+        raise APIConnectionError(
+            "HTTP 429 - Too many requests. "
+            "The API rate limit has been reached."
+        )
+
+    elif status >= 500:
+
+        raise APIConnectionError(
+            f"HTTP {status} - API server error."
+        )
+
+    elif status >= 400:
+
+        raise APIConnectionError(
+            f"HTTP {status} - API request failed. "
+            "Check the request payload and endpoint."
+        )
 
 
 # ============================================================
-# 10. API REQUEST
+# 11. API REQUEST
 # ============================================================
 
 def api_request(
@@ -402,11 +578,14 @@ def api_request(
 
     session = get_api_session()
 
+    headers = build_headers()
+
     method = method.upper()
 
     kwargs = {
-        "headers": build_headers(),
+        "headers": headers,
         "timeout": REQUEST_TIMEOUT,
+        "allow_redirects": False,
     }
 
     if method == "POST":
@@ -423,20 +602,47 @@ def api_request(
             f"Unsupported HTTP method: {method}"
         )
 
-    response = session.request(
-        method,
-        url,
-        **kwargs,
-    )
+    try:
 
-    if response.status_code in (401, 403):
-
-        raise PermissionError(
-            "API authentication failed. "
-            "Check your authorized credentials."
+        response = session.request(
+            method,
+            url,
+            **kwargs,
         )
 
-    response.raise_for_status()
+    except requests.exceptions.Timeout:
+
+        raise APIConnectionError(
+            "API request timed out. "
+            "Check network connectivity or increase timeout."
+        )
+
+    except requests.exceptions.ConnectionError:
+
+        raise APIConnectionError(
+            "Could not connect to the API server. "
+            "The endpoint may require corporate VPN "
+            "or private network access."
+        )
+
+    if response.status_code in [
+        301,
+        302,
+        303,
+        307,
+        308,
+    ]:
+
+        raise APIAuthenticationError(
+            "The API returned a redirect. "
+            "This may indicate a corporate SSO login flow. "
+            "Streamlit cannot automatically reuse your "
+            "browser authentication session."
+        )
+
+    interpret_api_error(
+        response
+    )
 
     try:
 
@@ -444,13 +650,83 @@ def api_request(
 
     except ValueError:
 
-        raise RuntimeError(
-            "API response is not valid JSON."
+        raise APIConnectionError(
+            "The API returned a non-JSON response. "
+            "Verify the endpoint and authentication method."
         )
 
 
 # ============================================================
-# 11. API RESPONSE NORMALIZATION
+# 12. API CONNECTION TEST
+# ============================================================
+
+def test_api_connection(
+    module_config,
+):
+
+    """
+    Performs one authorized API request.
+
+    The test requests one record to minimize traffic.
+    """
+
+    endpoint = module_config.get(
+        "endpoint",
+        "",
+    )
+
+    if not endpoint:
+
+        return {
+            "success": False,
+            "message": "API endpoint is not configured.",
+        }
+
+    payload = default_payload()
+
+    payload.update(
+        module_config.get(
+            "payload",
+            {},
+        )
+    )
+
+    payload["offset"] = 0
+    payload["count"] = 1
+
+    try:
+
+        response = api_request(
+            endpoint=endpoint,
+            method=module_config.get(
+                "method",
+                "POST",
+            ),
+            payload=payload,
+        )
+
+        records = extract_records(
+            response
+        )
+
+        return {
+            "success": True,
+            "message": (
+                "API connection successful. "
+                f"Test returned {len(records)} record(s)."
+            ),
+        }
+
+    except Exception as error:
+
+        return {
+            "success": False,
+            "message": str(error),
+        }
+
+
+# ============================================================
+# 13. API RESPONSE NORMALIZATION
 # ============================================================
 
 def extract_records(response):
@@ -477,7 +753,9 @@ def extract_records(response):
 
     for key in possible_keys:
 
-        value = response.get(key)
+        value = response.get(
+            key
+        )
 
         if isinstance(value, list):
 
@@ -487,20 +765,22 @@ def extract_records(response):
 
             try:
 
-                return extract_records(value)
+                return extract_records(
+                    value
+                )
 
             except ValueError:
 
                 continue
 
     raise ValueError(
-        "Could not locate records in API response. "
-        "Inspect the Network Response tab."
+        "Could not identify the records array. "
+        "Inspect the API Response tab."
     )
 
 
 # ============================================================
-# 12. TOTAL RECORD DETECTION
+# 14. TOTAL RECORD DETECTION
 # ============================================================
 
 def get_total_records(response):
@@ -518,7 +798,9 @@ def get_total_records(response):
 
     for key in possible_keys:
 
-        value = response.get(key)
+        value = response.get(
+            key
+        )
 
         if (
             isinstance(value, int)
@@ -533,11 +815,15 @@ def get_total_records(response):
         "page",
     ]:
 
-        nested = response.get(key)
+        nested = response.get(
+            key
+        )
 
         if isinstance(nested, dict):
 
-            total = get_total_records(nested)
+            total = get_total_records(
+                nested
+            )
 
             if total is not None:
 
@@ -547,7 +833,7 @@ def get_total_records(response):
 
 
 # ============================================================
-# 13. LAST PAGE DETECTION
+# 15. LAST PAGE DETECTION
 # ============================================================
 
 def is_last_page(response):
@@ -570,11 +856,15 @@ def is_last_page(response):
         "page",
     ]:
 
-        nested = response.get(key)
+        nested = response.get(
+            key
+        )
 
         if isinstance(nested, dict):
 
-            result = is_last_page(nested)
+            result = is_last_page(
+                nested
+            )
 
             if result is not None:
 
@@ -584,7 +874,7 @@ def is_last_page(response):
 
 
 # ============================================================
-# 14. OFFSET PAGINATION
+# 16. OFFSET PAGINATION
 # ============================================================
 
 def fetch_all_records(
@@ -593,7 +883,9 @@ def fetch_all_records(
     progress_callback=None,
 ):
 
-    endpoint = module_config["endpoint"]
+    endpoint = module_config[
+        "endpoint"
+    ]
 
     method = module_config.get(
         "method",
@@ -615,7 +907,9 @@ def fetch_all_records(
 
     seen_pages = set()
 
-    for page_number in range(MAX_API_PAGES):
+    for page_number in range(
+        MAX_API_PAGES
+    ):
 
         payload = base_payload.copy()
 
@@ -629,7 +923,9 @@ def fetch_all_records(
             payload=payload,
         )
 
-        records = extract_records(response)
+        records = extract_records(
+            response
+        )
 
         if not records:
 
@@ -647,14 +943,20 @@ def fetch_all_records(
 
             raise RuntimeError(
                 "Repeated API page detected. "
-                "Check API pagination."
+                "Check pagination configuration."
             )
 
-        seen_pages.add(page_hash)
+        seen_pages.add(
+            page_hash
+        )
 
-        all_records.extend(records)
+        all_records.extend(
+            records
+        )
 
-        total = get_total_records(response)
+        total = get_total_records(
+            response
+        )
 
         if progress_callback:
 
@@ -696,7 +998,7 @@ def fetch_all_records(
 
 
 # ============================================================
-# 15. RECORD NORMALIZATION
+# 17. RECORD NORMALIZATION
 # ============================================================
 
 def normalize_record(record):
@@ -730,7 +1032,7 @@ def create_record_hash(record):
 
 
 # ============================================================
-# 16. POSTGRESQL STORAGE
+# 18. SAVE DATA TO POSTGRESQL
 # ============================================================
 
 def save_records(
@@ -743,7 +1045,9 @@ def save_records(
 
     prepared = {}
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(
+        timezone.utc
+    )
 
     for record in records:
 
@@ -790,7 +1094,9 @@ def save_records(
 
             statement = pg_insert(
                 DataRecord
-            ).values(batch)
+            ).values(
+                batch
+            )
 
             statement = statement.on_conflict_do_update(
                 index_elements=[
@@ -803,7 +1109,9 @@ def save_records(
                 },
             )
 
-            session.execute(statement)
+            session.execute(
+                statement
+            )
 
     load_records.clear()
 
@@ -811,7 +1119,7 @@ def save_records(
 
 
 # ============================================================
-# 17. LOAD DATA
+# 19. LOAD DATA FROM POSTGRESQL
 # ============================================================
 
 @st.cache_data(
@@ -843,7 +1151,7 @@ def load_records(module):
 
 
 # ============================================================
-# 18. DATABASE STATISTICS
+# 20. DATABASE STATISTICS
 # ============================================================
 
 def get_database_statistics():
@@ -872,7 +1180,7 @@ def get_database_statistics():
 
 
 # ============================================================
-# 19. DATAFRAME CLEANING
+# 21. DATAFRAME CLEANING
 # ============================================================
 
 def clean_dataframe(df):
@@ -918,7 +1226,7 @@ def clean_dataframe(df):
 
 
 # ============================================================
-# 20. COLUMN DETECTION
+# 22. COLUMN DETECTION
 # ============================================================
 
 def find_column(df, candidates):
@@ -949,7 +1257,7 @@ def find_column(df, candidates):
 
 
 # ============================================================
-# 21. NUMERIC CONVERSION
+# 23. NUMERIC CONVERSION
 # ============================================================
 
 def numeric_series(df, candidates):
@@ -968,7 +1276,9 @@ def numeric_series(df, candidates):
 
     series = df[column]
 
-    if pd.api.types.is_numeric_dtype(series):
+    if pd.api.types.is_numeric_dtype(
+        series
+    ):
 
         return pd.to_numeric(
             series,
@@ -1009,7 +1319,7 @@ def numeric_series(df, candidates):
 
 
 # ============================================================
-# 22. DYNAMIC FILTERS
+# 24. DYNAMIC FILTERS
 # ============================================================
 
 def apply_filters(df, module_key):
@@ -1027,8 +1337,7 @@ def apply_filters(df, module_key):
     search = st.text_input(
         "Search all columns",
         placeholder=(
-            "Material number, work order, "
-            "plant, description, status..."
+            "Material, WO, plant, description, status..."
         ),
         key=f"search_{module_key}",
     )
@@ -1129,7 +1438,7 @@ def apply_filters(df, module_key):
 
 
 # ============================================================
-# 23. KPI DASHBOARD
+# 25. KPI DASHBOARD
 # ============================================================
 
 def display_kpis(df, module_key):
@@ -1298,7 +1607,7 @@ def display_kpis(df, module_key):
 
 
 # ============================================================
-# 24. CHARTS
+# 26. CHARTS
 # ============================================================
 
 def display_charts(df, module_key):
@@ -1447,7 +1756,7 @@ def display_charts(df, module_key):
 
 
 # ============================================================
-# 25. EXCEL EXPORT
+# 27. EXCEL EXPORT
 # ============================================================
 
 def dataframe_to_excel(df):
@@ -1495,7 +1804,7 @@ def dataframe_to_excel(df):
 
 
 # ============================================================
-# 26. EXPORT BUTTONS
+# 28. EXPORT BUTTONS
 # ============================================================
 
 def display_export(df, module_key):
@@ -1567,7 +1876,7 @@ def display_export(df, module_key):
 
 
 # ============================================================
-# 27. REFRESH API DATA
+# 29. REFRESH DATA
 # ============================================================
 
 def refresh_module(
@@ -1575,9 +1884,13 @@ def refresh_module(
     batch_size,
 ):
 
-    config = MODULES[module_name]
+    config = MODULES[
+        module_name
+    ]
 
-    module_key = config["key"]
+    module_key = config[
+        "key"
+    ]
 
     if not config["endpoint"]:
 
@@ -1648,6 +1961,20 @@ def refresh_module(
 
         st.cache_data.clear()
 
+    except APIAuthenticationError as error:
+
+        progress.empty()
+
+        status.error(
+            str(error)
+        )
+
+        st.info(
+            "Check the authentication settings "
+            "in Streamlit Secrets, then use "
+            "Test API Connection."
+        )
+
     except Exception as error:
 
         progress.empty()
@@ -1663,7 +1990,7 @@ def refresh_module(
 
 
 # ============================================================
-# 28. SIDEBAR
+# 30. SIDEBAR
 # ============================================================
 
 def display_sidebar():
@@ -1679,6 +2006,30 @@ def display_sidebar():
     st.sidebar.markdown(
         f"**Country:** {API_COUNTRY}"
     )
+
+    st.sidebar.divider()
+
+    st.sidebar.subheader(
+        "API Authentication"
+    )
+
+    st.sidebar.write(
+        f"Authentication: {API_AUTH_TYPE}"
+    )
+
+    try:
+
+        get_auth_config()
+
+        st.sidebar.success(
+            "Authentication configuration available."
+        )
+
+    except Exception as error:
+
+        st.sidebar.warning(
+            str(error)
+        )
 
     st.sidebar.divider()
 
@@ -1741,7 +2092,7 @@ def display_sidebar():
 
 
 # ============================================================
-# 29. ADVANCED API CONFIGURATION
+# 31. ADVANCED API CONFIGURATION
 # ============================================================
 
 def display_api_configuration():
@@ -1820,7 +2171,7 @@ def display_api_configuration():
 
 
 # ============================================================
-# 30. MODULE DISPLAY
+# 32. MODULE DISPLAY
 # ============================================================
 
 def display_module(
@@ -1828,19 +2179,51 @@ def display_module(
     batch_size,
 ):
 
-    config = MODULES[module_name]
+    config = MODULES[
+        module_name
+    ]
 
-    module_key = config["key"]
+    module_key = config[
+        "key"
+    ]
 
     st.header(
         module_name
     )
 
-    c1, c2 = st.columns(
-        [1, 4]
+    c1, c2, c3 = st.columns(
+        [1, 1, 3]
     )
 
     with c1:
+
+        if st.button(
+            "🔌 Test API",
+            key=f"test_{module_key}",
+            use_container_width=True,
+        ):
+
+            with st.spinner(
+                "Testing API connection..."
+            ):
+
+                result = test_api_connection(
+                    config
+                )
+
+            if result["success"]:
+
+                st.success(
+                    result["message"]
+                )
+
+            else:
+
+                st.error(
+                    result["message"]
+                )
+
+    with c2:
 
         if st.button(
             "🔄 Refresh Data",
@@ -1853,12 +2236,11 @@ def display_module(
                 batch_size=batch_size,
             )
 
-    with c2:
+    with c3:
 
         st.caption(
-            "Data is loaded from PostgreSQL. "
-            "Refresh only when synchronization "
-            "with the source API is required."
+            "Data is stored in PostgreSQL. "
+            "Use Test API before refreshing."
         )
 
     if not config["endpoint"]:
@@ -1886,7 +2268,8 @@ def display_module(
 
         st.warning(
             "No records available. "
-            "Use Refresh Data to import records."
+            "Use Refresh Data after confirming "
+            "the API connection."
         )
 
         return
@@ -1941,7 +2324,7 @@ def display_module(
 
 
 # ============================================================
-# 31. MAIN APPLICATION
+# 33. MAIN APPLICATION
 # ============================================================
 
 def main():
@@ -1959,8 +2342,7 @@ def main():
 
         st.error(
             "DATABASE_URL is missing. "
-            "Configure PostgreSQL in "
-            "Streamlit Community Cloud secrets."
+            "Configure PostgreSQL in Streamlit Secrets."
         )
 
         st.stop()
@@ -1987,7 +2369,7 @@ def main():
 
 
 # ============================================================
-# 32. APPLICATION ENTRY POINT
+# 34. APPLICATION ENTRY POINT
 # ============================================================
 
 if __name__ == "__main__":
