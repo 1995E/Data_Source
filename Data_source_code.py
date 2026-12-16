@@ -1,2265 +1,1724 @@
-import streamlit as st
+import io
+import json
+import time
+import hashlib
+import logging
+from datetime import datetime, timezone
+
 import pandas as pd
 import requests
-import json
-import re
-import hashlib
-import time
+import streamlit as st
 
-from io import BytesIO
-from datetime import datetime, timezone
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from sqlalchemy import create_engine, text
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+from sqlalchemy import (
+    create_engine,
+    Column,
+    String,
+    Text,
+    DateTime,
+    Integer,
+    select,
+    delete,
+    func,
+    Index,
+)
+from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
+
 
 # ============================================================
-# 1. STREAMLIT CONFIGURATION
+# 1. APPLICATION CONFIGURATION
 # ============================================================
 
 st.set_page_config(
-    page_title="Material Stock and Price Overview",
-    page_icon="📦",
-    layout="wide"
+    page_title="Maintenance & Material Dashboard",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
 )
 
-st.title("Material Stock and Price Overview")
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("maintenance_dashboard")
 
-st.caption(
-    "Material availability, stock valuation, material prices "
-    "and PostgreSQL database integration"
-)
 
-# ============================================================
-# 2. API CONFIGURATION
-# ============================================================
-
-BASE_URL = (
-    "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
-)
-
-AVAILABILITY_API = (
-    f"{BASE_URL}/api/v1/material/availability-on-stock"
-)
-
-PRICE_API = (
-    f"{BASE_URL}/api/v1/material/material-price"
-)
-
-FLOC_API = (
-    f"{BASE_URL}/api/v1/material/floc-info"
-)
-
-TIMEOUT = 60
-
-# ============================================================
-# 3. STREAMLIT SECRETS
-# ============================================================
-
-def get_secret(name, default=""):
+def get_secret(name, default=None):
     try:
         return st.secrets.get(name, default)
     except Exception:
         return default
 
 
-AUTH_METHOD = str(
-    get_secret("AUTH_METHOD", "bearer")
-).lower().strip()
+DATABASE_URL = get_secret("DATABASE_URL")
 
-API_TOKEN = get_secret("API_TOKEN", "")
-API_KEY = get_secret("API_KEY", "")
+API_BASE_URL = get_secret(
+    "API_BASE_URL",
+    "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+).rstrip("/")
 
-API_KEY_HEADER = get_secret(
-    "API_KEY_HEADER",
-    "x-api-key"
-)
+API_BEARER_TOKEN = get_secret("API_BEARER_TOKEN", "")
+API_COOKIE = get_secret("API_COOKIE", "")
 
-SESSION_COOKIE = get_secret(
-    "SESSION_COOKIE",
-    ""
-)
+COUNTRY = get_secret("API_COUNTRY", "Angola")
 
-TENANT_ID = get_secret(
-    "AZURE_TENANT_ID",
-    ""
-)
+REQUEST_TIMEOUT = 60
+MAX_API_PAGES = 2000
+MAX_API_RECORDS = 500000
+DEFAULT_PAGE_SIZE = 100
 
-CLIENT_ID = get_secret(
-    "AZURE_CLIENT_ID",
-    ""
-)
+# IMPORTANT:
+# The request payloads must be checked against the browser's
+# Network > Payload tab.
+#
+# The defaults below are configurable examples.
+# They are NOT confirmed API request contracts.
 
-CLIENT_SECRET = get_secret(
-    "AZURE_CLIENT_SECRET",
-    ""
-)
 
-API_SCOPE = get_secret(
-    "AZURE_API_SCOPE",
-    ""
-)
+MODULES = {
+    "Tracking WO": {
+        "key": "tracking_wo",
+        "endpoint": "/api/v1/wo/tracking-for-wo",
+        "method": "POST",
+        "payload": {},
+    },
 
-DATABASE_URL = get_secret(
-    "DATABASE_URL",
-    ""
-)
+    "Material Overview": {
+        "key": "material_overview",
+        "endpoint": "/api/v1/material/availability-on-stock",
+        "method": "POST",
+        "payload": {},
+    },
+
+    "MRP Review": {
+        "key": "mrp_review",
+        "endpoint": "/api/v1/mrp/list",
+        "method": "POST",
+        "payload": {},
+    },
+
+    "Tracking PR": {
+        "key": "tracking_pr",
+        "endpoint": "",
+        "method": "POST",
+        "payload": {},
+    },
+
+    "Tracking PO": {
+        "key": "tracking_po",
+        "endpoint": "",
+        "method": "POST",
+        "payload": {},
+    },
+}
+
 
 # ============================================================
-# 4. DEFAULT AVAILABILITY FILTERS
+# 2. POSTGRESQL DATABASE
 # ============================================================
 
-# Reconstructed from the visible Chrome DevTools payload.
-# For exact compatibility, configure AVAILABILITY_FILTERS_JSON
-# using the complete currentFilters array from DevTools.
-
-DEFAULT_FILTERS = [
-    {
-        "name": "Availability status",
-        "selected": [
-            "At stock mini",
-            "Missing",
-            "OK"
-        ],
-        "currentlyShown": 100
-    }
-]
+Base = declarative_base()
 
 
-def get_availability_filters():
+class DataRecord(Base):
+    __tablename__ = "maintenance_records"
 
-    configured = get_secret(
-        "AVAILABILITY_FILTERS_JSON",
-        ""
+    id = Column(Integer, primary_key=True, autoincrement=True)
+
+    module = Column(String(100), nullable=False)
+
+    record_hash = Column(String(64), nullable=False)
+
+    data = Column(JSONB, nullable=False)
+
+    updated_at = Column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
     )
 
-    if not configured:
-        return DEFAULT_FILTERS
-
-    if isinstance(configured, list):
-        filters = configured
-    else:
-        try:
-            filters = json.loads(configured)
-        except json.JSONDecodeError:
-            raise ValueError(
-                "AVAILABILITY_FILTERS_JSON must be valid JSON."
-            )
-
-    if not isinstance(filters, list):
-        raise ValueError(
-            "AVAILABILITY_FILTERS_JSON must contain a JSON array."
-        )
-
-    return filters
-
-
-# ============================================================
-# 5. MICROSOFT ENTRA ID AUTHENTICATION
-# ============================================================
-
-@st.cache_data(ttl=240, show_spinner=False)
-def get_entra_token(
-    tenant_id,
-    client_id,
-    client_secret,
-    api_scope
-):
-
-    if not all([
-        tenant_id,
-        client_id,
-        client_secret,
-        api_scope
-    ]):
-        raise ValueError(
-            "Microsoft Entra ID configuration is incomplete."
-        )
-
-    token_url = (
-        f"https://login.microsoftonline.com/"
-        f"{tenant_id}/oauth2/v2.0/token"
+    __table_args__ = (
+        Index(
+            "idx_module_hash",
+            "module",
+            "record_hash",
+            unique=True,
+        ),
+        Index(
+            "idx_module_updated",
+            "module",
+            "updated_at",
+        ),
     )
 
-    payload = {
-        "grant_type": "client_credentials",
-        "client_id": client_id,
-        "client_secret": client_secret,
-        "scope": api_scope
-    }
 
-    response = requests.post(
-        token_url,
-        data=payload,
-        timeout=TIMEOUT
-    )
+@st.cache_resource
+def get_database():
 
-    if not response.ok:
-        raise PermissionError(
-            f"Microsoft Entra ID authentication failed: "
-            f"HTTP {response.status_code}."
-        )
-
-    token = response.json().get("access_token")
-
-    if not token:
+    if not DATABASE_URL:
         raise RuntimeError(
-            "Microsoft Entra ID did not return an access token."
+            "DATABASE_URL is missing from Streamlit secrets."
         )
 
-    return token
+    engine = create_engine(
+        DATABASE_URL,
+        pool_size=5,
+        max_overflow=5,
+        pool_pre_ping=True,
+        pool_recycle=1800,
+        pool_timeout=30,
+        connect_args={
+            "connect_timeout": 15,
+        },
+    )
+
+    Base.metadata.create_all(engine)
+
+    SessionLocal = sessionmaker(
+        bind=engine,
+        expire_on_commit=False,
+    )
+
+    return engine, SessionLocal
 
 
 # ============================================================
-# 6. AUTHENTICATION HEADERS
+# 3. API CONNECTION
 # ============================================================
+
+@st.cache_resource
+def get_api_session():
+
+    session = requests.Session()
+
+    retry_strategy = Retry(
+        total=3,
+        connect=3,
+        read=0,
+        status=3,
+        backoff_factor=1,
+        status_forcelist=[429, 502, 503, 504],
+        allowed_methods=["GET", "HEAD", "OPTIONS"],
+        respect_retry_after_header=True,
+    )
+
+    adapter = HTTPAdapter(
+        max_retries=retry_strategy,
+        pool_connections=10,
+        pool_maxsize=10,
+    )
+
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+
+    session.headers.update({
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    })
+
+    return session
+
 
 def build_headers():
 
-    headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": "Streamlit-Material-Overview/4.0"
-    }
+    headers = {}
 
-    if AUTH_METHOD == "bearer":
-
-        if not API_TOKEN:
-            raise ValueError(
-                "API_TOKEN is missing from Streamlit Secrets."
-            )
-
+    if API_BEARER_TOKEN:
         headers["Authorization"] = (
-            f"Bearer {API_TOKEN}"
+            f"Bearer {API_BEARER_TOKEN}"
         )
 
-    elif AUTH_METHOD == "entra":
-
-        token = get_entra_token(
-            TENANT_ID,
-            CLIENT_ID,
-            CLIENT_SECRET,
-            API_SCOPE
-        )
-
-        headers["Authorization"] = (
-            f"Bearer {token}"
-        )
-
-    elif AUTH_METHOD == "api_key":
-
-        if not API_KEY:
-            raise ValueError(
-                "API_KEY is missing from Streamlit Secrets."
-            )
-
-        headers[API_KEY_HEADER] = API_KEY
-
-    elif AUTH_METHOD == "cookie":
-
-        if not SESSION_COOKIE:
-            raise ValueError(
-                "SESSION_COOKIE is missing from Streamlit Secrets."
-            )
-
-        headers["Cookie"] = SESSION_COOKIE
-
-    elif AUTH_METHOD == "none":
-        pass
-
-    else:
-        raise ValueError(
-            f"Unsupported authentication method: {AUTH_METHOD}"
-        )
+    if API_COOKIE:
+        headers["Cookie"] = API_COOKIE
 
     return headers
 
 
-# ============================================================
-# 7. API ERROR HANDLING
-# ============================================================
-
-class APIError(Exception):
-
-    def __init__(
-        self,
-        message,
-        status_code=None
-    ):
-        super().__init__(message)
-        self.status_code = status_code
-
-
-def call_api(
+def api_request(
     endpoint,
-    method="GET",
+    method="POST",
+    payload=None,
     params=None,
-    payload=None
 ):
+
+    if not endpoint:
+        raise ValueError("API endpoint is not configured.")
+
+    url = API_BASE_URL + endpoint
+
+    session = get_api_session()
 
     headers = build_headers()
 
-    kwargs = {
+    method = method.upper()
+
+    request_kwargs = {
         "headers": headers,
-        "params": params,
-        "timeout": TIMEOUT,
-        "allow_redirects": False
+        "timeout": REQUEST_TIMEOUT,
     }
 
-    if method.upper() == "POST":
+    if params is not None:
+        request_kwargs["params"] = params
 
-        response = requests.post(
-            endpoint,
-            json=payload,
-            **kwargs
-        )
+    if method in ("POST", "PUT", "PATCH"):
+        request_kwargs["json"] = payload or {}
 
-    else:
+    response = session.request(
+        method,
+        url,
+        **request_kwargs,
+    )
 
-        response = requests.get(
-            endpoint,
-            **kwargs
-        )
-
-    status = response.status_code
-
-    if status == 400:
-        raise APIError(
-            "HTTP 400: Invalid request payload or parameters.",
-            status
-        )
-
-    if status == 401:
-        raise APIError(
-            "HTTP 401: Authentication failed. "
-            "Check your token and API permissions.",
-            status
-        )
-
-    if status == 403:
-        raise APIError(
-            "HTTP 403: Access forbidden. "
-            "Check API permissions and corporate network access.",
-            status
-        )
-
-    if status == 404:
-        raise APIError(
-            "HTTP 404: API endpoint not found.",
-            status
-        )
-
-    if status == 429:
-        raise APIError(
-            "HTTP 429: API rate limit exceeded.",
-            status
-        )
-
-    if status >= 500:
-        raise APIError(
-            f"HTTP {status}: API server error. "
-            "Verify the exact request payload and contact "
-            "the API owner if the request is valid.",
-            status
-        )
-
-    if status in [301, 302, 303, 307, 308]:
-        raise APIError(
-            "The API redirected the request. "
-            "Interactive corporate SSO may be required.",
-            status
+    if response.status_code in (401, 403):
+        raise PermissionError(
+            "API authentication failed or access is denied. "
+            "Check your authorized credentials."
         )
 
     response.raise_for_status()
 
-    content_type = response.headers.get(
-        "Content-Type",
-        ""
-    ).lower()
+    try:
+        return response.json()
 
-    if "json" not in content_type:
-        raise APIError(
-            "The API did not return JSON."
+    except ValueError:
+        raise RuntimeError(
+            "The API did not return valid JSON. "
+            "Check authentication and endpoint configuration."
         )
 
-    return response.json()
-
 
 # ============================================================
-# 8. AVAILABILITY API PAYLOAD
+# 4. API RESPONSE NORMALIZATION
 # ============================================================
 
-def build_availability_payload(
-    country,
-    offset,
-    count
-):
+def extract_records(response):
 
-    return {
-        "apiName": None,
-        "count": int(count),
-        "country": country,
-        "currentFilters": get_availability_filters(),
-        "offset": int(offset),
-        "sortColumn": None,
-        "sortDirection": None,
-        "viewName": None
+    """
+    Supports common API response structures:
+
+    [
+        {...},
+        {...}
+    ]
+
+    {
+        "data": [...]
     }
 
-
-def get_availability_page(
-    country,
-    offset=0,
-    count=25
-):
-
-    payload = build_availability_payload(
-        country,
-        offset,
-        count
-    )
-
-    return call_api(
-        endpoint=AVAILABILITY_API,
-        method="POST",
-        payload=payload
-    )
-
-
-# ============================================================
-# 9. JSON NORMALIZATION
-# ============================================================
-
-def normalize_key(value):
-
-    return re.sub(
-        r"[^a-z0-9]",
-        "",
-        str(value).lower()
-    )
-
-
-def find_records(data, expected_fields):
-
-    expected = {
-        normalize_key(field)
-        for field in expected_fields
+    {
+        "content": [...]
     }
 
-    if isinstance(data, list):
+    {
+        "data": {
+            "items": [...]
+        }
+    }
+    """
 
-        if not data:
-            return []
+    if isinstance(response, list):
+        return response
 
-        if all(
-            isinstance(item, dict)
-            for item in data
-        ):
+    if not isinstance(response, dict):
+        raise ValueError(
+            "Unsupported API response structure."
+        )
 
-            matching = any(
-                expected.intersection(
-                    normalize_key(key)
-                    for key in item.keys()
-                )
-                for item in data
-            )
+    keys = [
+        "content",
+        "items",
+        "records",
+        "results",
+        "rows",
+        "data",
+        "list",
+    ]
 
-            if matching:
-                return data
+    for key in keys:
 
-        for item in data:
+        value = response.get(key)
 
-            result = find_records(
-                item,
-                expected_fields
-            )
+        if isinstance(value, list):
+            return value
 
-            if result:
+        if isinstance(value, dict):
+            try:
+                return extract_records(value)
+            except ValueError:
+                pass
+
+    raise ValueError(
+        "Could not locate records in the API response. "
+        "Inspect the response JSON and adjust extract_records()."
+    )
+
+
+def get_total_records(response):
+
+    if not isinstance(response, dict):
+        return None
+
+    for key in [
+        "totalElements",
+        "totalRecords",
+        "totalCount",
+        "total",
+        "count",
+    ]:
+
+        value = response.get(key)
+
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+
+    for key in ["data", "pagination", "page"]:
+
+        nested = response.get(key)
+
+        if isinstance(nested, dict):
+
+            result = get_total_records(nested)
+
+            if result is not None:
                 return result
 
-    elif isinstance(data, dict):
+    return None
 
-        keys = {
-            normalize_key(key)
-            for key in data.keys()
+
+def get_last_page(response):
+
+    if not isinstance(response, dict):
+        return None
+
+    if response.get("last") is True:
+        return True
+
+    if response.get("hasNext") is False:
+        return True
+
+    for key in ["data", "pagination", "page"]:
+
+        nested = response.get(key)
+
+        if isinstance(nested, dict):
+
+            result = get_last_page(nested)
+
+            if result is not None:
+                return result
+
+    return None
+
+
+# ============================================================
+# 5. PAGINATION
+# ============================================================
+
+def fetch_all_records(
+    module_config,
+    page_size=100,
+    pagination_mode="page",
+    page_start=0,
+    page_field="page",
+    size_field="size",
+    progress_callback=None,
+):
+
+    """
+    Pagination modes:
+
+    page:
+        {"page": 0, "size": 100}
+
+    offset:
+        {"offset": 0, "limit": 100}
+
+    none:
+        Single API request.
+
+    The exact mode must match the source API.
+    """
+
+    endpoint = module_config["endpoint"]
+
+    method = module_config["method"]
+
+    base_payload = module_config.get("payload", {})
+
+    all_records = []
+
+    seen_pages = set()
+
+    total_expected = None
+
+    max_pages = (
+        1 if pagination_mode == "none"
+        else MAX_API_PAGES
+    )
+
+    for page_index in range(max_pages):
+
+        payload = dict(base_payload)
+
+        if pagination_mode == "page":
+
+            payload[page_field] = (
+                page_start + page_index
+            )
+
+            payload[size_field] = page_size
+
+        elif pagination_mode == "offset":
+
+            payload["offset"] = (
+                page_index * page_size
+            )
+
+            payload["limit"] = page_size
+
+        response = api_request(
+            endpoint=endpoint,
+            method=method,
+            payload=payload,
+        )
+
+        records = extract_records(response)
+
+        if not records:
+            break
+
+        # Detect repeated pages to avoid infinite loops.
+        page_signature = hashlib.sha256(
+            json.dumps(
+                records,
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+
+        if page_signature in seen_pages:
+            raise RuntimeError(
+                "The API returned a repeated page. "
+                "Check the pagination configuration."
+            )
+
+        seen_pages.add(page_signature)
+
+        all_records.extend(records)
+
+        total_expected = get_total_records(response)
+
+        if progress_callback:
+            progress_callback(
+                len(all_records),
+                total_expected,
+            )
+
+        if len(all_records) >= MAX_API_RECORDS:
+            raise RuntimeError(
+                "Maximum API record limit reached. "
+                "Use smaller extraction ranges."
+            )
+
+        if pagination_mode == "none":
+            break
+
+        if get_last_page(response) is True:
+            break
+
+        if (
+            total_expected is not None
+            and len(all_records) >= total_expected
+        ):
+            break
+
+        if len(records) < page_size:
+            break
+
+    else:
+        raise RuntimeError(
+            "Maximum page limit reached before pagination "
+            "was confirmed complete."
+        )
+
+    return all_records
+
+
+# ============================================================
+# 6. DATABASE STORAGE
+# ============================================================
+
+def normalize_record(record):
+
+    if not isinstance(record, dict):
+        return {"value": record}
+
+    return json.loads(
+        json.dumps(record, default=str)
+    )
+
+
+def create_record_hash(record):
+
+    serialized = json.dumps(
+        record,
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
+
+    return hashlib.sha256(
+        serialized.encode("utf-8")
+    ).hexdigest()
+
+
+def save_records(
+    module,
+    records,
+    replace_existing=True,
+):
+
+    """
+    Atomic replacement:
+    Existing records remain available if the import fails.
+
+    Exact duplicate JSON records are removed.
+    Distinct rows with different JSON content are retained.
+
+    For long-term incremental updates, replace the content
+    hash with a stable business key from the source API.
+    """
+
+    engine, SessionLocal = get_database()
+
+    prepared = {}
+
+    now = datetime.now(timezone.utc)
+
+    for record in records:
+
+        normalized = normalize_record(record)
+
+        record_hash = create_record_hash(normalized)
+
+        prepared[record_hash] = {
+            "module": module,
+            "record_hash": record_hash,
+            "data": normalized,
+            "updated_at": now,
         }
 
-        if expected.intersection(keys):
-            return [data]
+    values = list(prepared.values())
 
-        preferred_keys = [
-            "data",
-            "items",
-            "results",
-            "content",
-            "records",
-            "materials",
-            "materialList",
-            "materialPrices",
-            "rows"
-        ]
+    batch_size = 500
 
-        for key in preferred_keys:
+    with SessionLocal.begin() as session:
 
-            if key in data:
+        if replace_existing:
 
-                result = find_records(
-                    data[key],
-                    expected_fields
+            session.execute(
+                delete(DataRecord).where(
+                    DataRecord.module == module
                 )
+            )
 
-                if result:
-                    return result
+        for start in range(0, len(values), batch_size):
 
-        for value in data.values():
+            batch = values[
+                start:start + batch_size
+            ]
 
-            if isinstance(value, (dict, list)):
+            statement = pg_insert(
+                DataRecord
+            ).values(batch)
 
-                result = find_records(
-                    value,
-                    expected_fields
-                )
+            statement = statement.on_conflict_do_update(
+                index_elements=[
+                    "module",
+                    "record_hash",
+                ],
+                set_={
+                    "data": statement.excluded.data,
+                    "updated_at": statement.excluded.updated_at,
+                },
+            )
 
-                if result:
-                    return result
+            session.execute(statement)
 
-    return []
+    load_records.clear()
+
+    return len(values)
 
 
-def standardize_columns(df, aliases):
+@st.cache_data(ttl=300, show_spinner=False)
+def load_records(module):
+
+    engine, SessionLocal = get_database()
+
+    with SessionLocal() as session:
+
+        result = session.execute(
+            select(DataRecord.data).where(
+                DataRecord.module == module
+            )
+        ).scalars().all()
+
+    if not result:
+        return pd.DataFrame()
+
+    return pd.json_normalize(result, sep="_")
+
+
+def get_database_statistics():
+
+    engine, SessionLocal = get_database()
+
+    with SessionLocal() as session:
+
+        rows = session.execute(
+            select(
+                DataRecord.module,
+                func.count(DataRecord.id),
+                func.max(DataRecord.updated_at),
+            ).group_by(
+                DataRecord.module
+            )
+        ).all()
+
+    return {
+        row[0]: {
+            "records": row[1],
+            "updated_at": row[2],
+        }
+        for row in rows
+    }
+
+
+# ============================================================
+# 7. DATA CLEANING
+# ============================================================
+
+def clean_dataframe(df):
 
     if df.empty:
         return df
 
-    alias_map = {
-        normalize_key(alias): target
-        for alias, target in aliases.items()
-    }
+    df = df.copy()
 
-    rename_map = {}
+    # Normalize column labels.
+    df.columns = [
+        str(column).strip()
+        for column in df.columns
+    ]
 
+    # Convert nested objects to JSON strings.
     for column in df.columns:
 
-        key = normalize_key(column)
+        if df[column].map(
+            lambda value: isinstance(
+                value,
+                (dict, list),
+            )
+        ).any():
 
-        if key in alias_map:
-            rename_map[column] = alias_map[key]
-
-    df = df.rename(columns=rename_map)
-
-    df = df.loc[
-        :,
-        ~df.columns.duplicated()
-    ]
+            df[column] = df[column].apply(
+                lambda value: (
+                    json.dumps(
+                        value,
+                        ensure_ascii=False,
+                        default=str,
+                    )
+                    if isinstance(value, (dict, list))
+                    else value
+                )
+            )
 
     return df
 
 
+def find_column(df, candidates):
+
+    normalized = {
+        str(column).lower().replace(
+            " ", ""
+        ).replace(
+            "_", ""
+        ): column
+        for column in df.columns
+    }
+
+    for candidate in candidates:
+
+        key = candidate.lower().replace(
+            " ", ""
+        ).replace(
+            "_", ""
+        )
+
+        if key in normalized:
+            return normalized[key]
+
+    return None
+
+
+def numeric_series(df, candidates):
+
+    column = find_column(df, candidates)
+
+    if column is None:
+        return pd.Series(
+            0.0,
+            index=df.index,
+        )
+
+    series = df[column]
+
+    if pd.api.types.is_numeric_dtype(series):
+        return pd.to_numeric(
+            series,
+            errors="coerce",
+        ).fillna(0)
+
+    text = series.astype(str).str.strip()
+
+    # Handles common comma-decimal values.
+    comma_decimal = (
+        text.str.contains(",", regex=False)
+        & ~text.str.contains(".", regex=False)
+    )
+
+    text.loc[comma_decimal] = (
+        text.loc[comma_decimal]
+        .str.replace(",", ".", regex=False)
+    )
+
+    return pd.to_numeric(
+        text,
+        errors="coerce",
+    ).fillna(0)
+
+
 # ============================================================
-# 10. NORMALIZE MATERIAL AVAILABILITY
+# 8. FILTERS
 # ============================================================
 
-def normalize_availability(data):
+def apply_filters(df, module_key):
 
-    if isinstance(data, pd.DataFrame):
-        df = data.copy()
+    if df.empty:
+        return df
 
-    else:
+    filtered = df.copy()
 
-        records = find_records(
-            data,
+    st.markdown("### Filters")
+
+    search = st.text_input(
+        "Search across all columns",
+        key=f"search_{module_key}",
+        placeholder="Material number, WO, plant, description...",
+    )
+
+    if search:
+
+        mask = pd.Series(
+            False,
+            index=filtered.index,
+        )
+
+        for column in filtered.columns:
+
+            mask = mask | (
+                filtered[column]
+                .astype(str)
+                .str.contains(
+                    search,
+                    case=False,
+                    na=False,
+                    regex=False,
+                )
+            )
+
+        filtered = filtered.loc[mask]
+
+    preferred_filters = [
+        ["plant", "plantName"],
+        ["plantCode"],
+        ["woSite", "site"],
+        ["priority"],
+        ["systemStatus"],
+        ["userStatus"],
+        ["fasd"],
+        ["criticality"],
+        ["availabilityStatus"],
+        ["recommendation"],
+        ["plannedOrderStatus"],
+        ["discipline"],
+    ]
+
+    available_columns = []
+
+    for candidates in preferred_filters:
+
+        column = find_column(
+            filtered,
+            candidates,
+        )
+
+        if (
+            column is not None
+            and column not in available_columns
+        ):
+            available_columns.append(column)
+
+    if available_columns:
+
+        with st.expander(
+            "Advanced filters",
+            expanded=False,
+        ):
+
+            for column in available_columns:
+
+                values = sorted(
+                    filtered[column]
+                    .dropna()
+                    .astype(str)
+                    .unique()
+                    .tolist()
+                )
+
+                if len(values) > 500:
+                    continue
+
+                selected = st.multiselect(
+                    column,
+                    options=values,
+                    key=f"{module_key}_{column}",
+                )
+
+                if selected:
+
+                    filtered = filtered[
+                        filtered[column]
+                        .astype(str)
+                        .isin(selected)
+                    ]
+
+    return filtered
+
+
+# ============================================================
+# 9. KPI DASHBOARDS
+# ============================================================
+
+def display_kpis(df, module_key):
+
+    if df.empty:
+        return
+
+    if module_key == "tracking_wo":
+
+        wo_col = find_column(
+            df,
+            [
+                "woNumber",
+                "workOrder",
+                "woNo",
+                "wo",
+            ],
+        )
+
+        priority_col = find_column(
+            df,
+            ["priority"],
+        )
+
+        c1, c2, c3 = st.columns(3)
+
+        c1.metric(
+            "WO Operations",
+            f"{len(df):,}",
+        )
+
+        unique_wo = (
+            df[wo_col].nunique()
+            if wo_col
+            else len(df)
+        )
+
+        c2.metric(
+            "Unique Work Orders",
+            f"{unique_wo:,}",
+        )
+
+        priority_3 = (
+            (
+                df[priority_col]
+                .astype(str)
+                .str.strip() == "3"
+            ).sum()
+            if priority_col
+            else 0
+        )
+
+        c3.metric(
+            "Priority 3 Records",
+            f"{priority_3:,}",
+        )
+
+    elif module_key == "material_overview":
+
+        material_col = find_column(
+            df,
             [
                 "materialNumber",
                 "materialNo",
-                "materialCode",
-                "plantCode",
-                "plantId"
-            ]
+                "material",
+            ],
         )
 
-        if not records:
-            return pd.DataFrame()
-
-        df = pd.json_normalize(records)
-
-    aliases = {
-
-        "materialNumber": "Material Number",
-        "materialNo": "Material Number",
-        "materialCode": "Material Number",
-        "materialN": "Material Number",
-
-        "materialDescription": "Material Description",
-        "description": "Material Description",
-
-        "manufacturerName": "Manufacturer Name",
-        "manufacturer": "Manufacturer Name",
-
-        "manufacturerPN": "Manufacturer P/N",
-        "manufacturerPartNumber": "Manufacturer P/N",
-
-        "materialGroup": "Material Group",
-
-        "materialDiscipline": "Material Discipline",
-        "discipline": "Material Discipline",
-
-        "unit": "Unit",
-        "baseUnit": "Unit",
-
-        "materialRegime": "Material Regime",
-        "regime": "Material Regime",
-
-        "criticality": "Criticality",
-
-        "plantCode": "Plant Code",
-        "plantId": "Plant Code",
-
-        "plant": "Plant",
-
-        "criticalPart": "Critical Part",
-
-        "storageBin": "Storage Bin",
-
-        "fasd": "FASD",
-
-        "availabilityStatus": "Availability Status",
-
-        "blockingStatus": "Blocking Status"
-    }
-
-    df = standardize_columns(
-        df,
-        aliases
-    )
-
-    required = [
-        "Material Number",
-        "Plant Code"
-    ]
-
-    missing = [
-        col
-        for col in required
-        if col not in df.columns
-    ]
-
-    if missing:
-        raise ValueError(
-            "Required availability columns missing: "
-            + ", ".join(missing)
+        fasd_col = find_column(
+            df,
+            ["fasd"],
         )
 
-    df["Material Number"] = (
-        df["Material Number"]
-        .astype("string")
-        .str.strip()
-    )
+        c1, c2, c3, c4 = st.columns(4)
 
-    df["Plant Code"] = (
-        df["Plant Code"]
-        .astype("string")
-        .str.strip()
-        .str.upper()
-    )
-
-    df = df.dropna(
-        subset=required
-    )
-
-    df = df[
-        df["Material Number"].ne("")
-        &
-        df["Plant Code"].ne("")
-    ]
-
-    return df.reset_index(drop=True)
-
-
-# ============================================================
-# 11. AUTOMATIC PAGINATION
-# ============================================================
-
-def get_all_materials(
-    country="Angola",
-    page_size=25,
-    max_pages=1000
-):
-
-    all_frames = []
-
-    offset = 0
-
-    seen_pages = set()
-
-    progress = st.progress(0)
-
-    status = st.empty()
-
-    for page in range(max_pages):
-
-        response_data = get_availability_page(
-            country=country,
-            offset=offset,
-            count=page_size
+        c1.metric(
+            "Material/Plant Records",
+            f"{len(df):,}",
         )
 
-        page_df = normalize_availability(
-            response_data
+        unique_materials = (
+            df[material_col].nunique()
+            if material_col
+            else len(df)
         )
 
-        if page_df.empty:
-            break
-
-        # Prevent repeated pages and infinite loops.
-
-        signature_data = page_df.to_json(
-            orient="records",
-            date_format="iso"
+        c2.metric(
+            "Unique Materials",
+            f"{unique_materials:,}",
         )
 
-        signature = hashlib.sha256(
-            signature_data.encode("utf-8")
-        ).hexdigest()
+        if fasd_col:
 
-        if signature in seen_pages:
-
-            st.warning(
-                "Repeated API page detected. "
-                "Pagination stopped to prevent duplicates."
+            status = (
+                df[fasd_col]
+                .astype(str)
+                .str.lower()
+                .str.strip()
             )
 
-            break
+            dead = (status == "dead").sum()
 
-        seen_pages.add(signature)
+            slow = (status == "slow").sum()
 
-        all_frames.append(page_df)
+        else:
+            dead = 0
+            slow = 0
 
-        records_received = len(page_df)
-
-        # Advance using the requested page size.
-        # This avoids overlapping pages if the API returns
-        # fewer usable rows after normalization.
-
-        offset += page_size
-
-        total_rows = sum(
-            len(frame)
-            for frame in all_frames
+        c3.metric(
+            "Dead Stock Records",
+            f"{dead:,}",
         )
 
-        status.caption(
-            f"Retrieved {total_rows:,} material rows "
-            f"across {page + 1:,} pages."
+        c4.metric(
+            "Slow Stock Records",
+            f"{slow:,}",
         )
 
-        progress.progress(
-            min(
-                (page + 1) / max_pages,
-                1.0
-            )
+    elif module_key == "mrp_review":
+
+        qty = numeric_series(
+            df,
+            ["qty", "quantity"],
         )
 
-        if records_received < page_size:
-            break
+        price = numeric_series(
+            df,
+            [
+                "plannedOrderPrice",
+                "orderPrice",
+            ],
+        )
+
+        c1, c2, c3 = st.columns(3)
+
+        c1.metric(
+            "MRP Records",
+            f"{len(df):,}",
+        )
+
+        c2.metric(
+            "Total Planned Quantity",
+            f"{qty.sum():,.0f}",
+        )
+
+        c3.metric(
+            "Total Planned Order Value",
+            f"{price.sum():,.2f}",
+        )
 
     else:
 
-        st.warning(
-            "Maximum pagination limit reached. "
-            "The material dataset may be incomplete."
+        st.metric(
+            "Total Records",
+            f"{len(df):,}",
         )
 
-    progress.empty()
-    status.empty()
-
-    if not all_frames:
-        return pd.DataFrame()
-
-    return pd.concat(
-        all_frames,
-        ignore_index=True
-    )
-
 
 # ============================================================
-# 12. MATERIAL PRICE API
+# 10. CHARTS
 # ============================================================
 
-def get_material_price(
-    material_number,
-    country,
-    plant_code
-):
-
-    params = {
-        "materialNumber": str(material_number),
-        "country": country,
-        "plantId": str(plant_code)
-    }
-
-    return call_api(
-        endpoint=PRICE_API,
-        method="GET",
-        params=params
-    )
-
-
-# ============================================================
-# 13. NUMERIC CONVERSION
-# ============================================================
-
-def parse_number(value):
-
-    if pd.isna(value):
-        return float("nan")
-
-    if isinstance(value, (int, float)):
-        return float(value)
-
-    value = str(value).strip()
-
-    if not value:
-        return float("nan")
-
-    value = re.sub(
-        r"[^\d,.\-]",
-        "",
-        value
-    )
-
-    if not value:
-        return float("nan")
-
-    if "," in value and "." in value:
-
-        if value.rfind(",") > value.rfind("."):
-
-            value = (
-                value.replace(".", "")
-                .replace(",", ".")
-            )
-
-        else:
-            value = value.replace(",", "")
-
-    elif "," in value:
-
-        parts = value.split(",")
-
-        if len(parts) == 2 and len(parts[-1]) <= 2:
-            value = value.replace(",", ".")
-
-        elif len(parts) == 2 and len(parts[-1]) == 3:
-            value = value.replace(",", "")
-
-        else:
-            value = value.replace(",", ".")
-
-    elif value.count(".") > 1:
-
-        parts = value.split(".")
-
-        value = (
-            "".join(parts[:-1])
-            + "."
-            + parts[-1]
-        )
-
-    try:
-        return float(value)
-
-    except ValueError:
-        return float("nan")
-
-
-# ============================================================
-# 14. NORMALIZE MATERIAL PRICES
-# ============================================================
-
-def normalize_price(data):
-
-    records = find_records(
-        data,
-        [
-            "valuationType",
-            "stockQuantity",
-            "stockValue",
-            "prices",
-            "materialPrice"
-        ]
-    )
-
-    if not records:
-        return pd.DataFrame()
-
-    df = pd.json_normalize(records)
-
-    aliases = {
-
-        "companyCode": "Company Code",
-
-        "plant": "Plant",
-        "plantId": "Plant",
-        "plantCode": "Plant",
-
-        "valuationType": "Valuation Type",
-
-        "stockQuantity": "Stock Quantity",
-
-        "prices": "Material Price USD",
-        "price": "Material Price USD",
-        "priceUSD": "Material Price USD",
-        "materialPrice": "Material Price USD",
-
-        "priceController": "Price Controller",
-        "priceControl": "Price Controller",
-
-        "stockValue": "Stock Value USD",
-        "stockValueUSD": "Stock Value USD"
-    }
-
-    df = standardize_columns(
-        df,
-        aliases
-    )
-
-    numeric_columns = [
-        "Stock Quantity",
-        "Material Price USD",
-        "Stock Value USD"
-    ]
-
-    for column in numeric_columns:
-
-        if column not in df.columns:
-            df[column] = float("nan")
-
-        df[column] = df[column].apply(
-            parse_number
-        )
-
-    for column in [
-        "Valuation Type",
-        "Company Code",
-        "Price Controller"
-    ]:
-
-        if column not in df.columns:
-            df[column] = None
-
-    return df
-
-
-# ============================================================
-# 15. MATERIAL PRICE SELECTION
-# ============================================================
-
-def empty_price_result(status):
-
-    return {
-        "Material Price USD": None,
-        "Valuation Type": None,
-        "Stock Quantity": None,
-        "Stock Value USD": None,
-        "Company Code": None,
-        "Price Controller": None,
-        "Price Selection Status": status,
-        "Selected Valuation Count": 0
-    }
-
-
-def select_price(df):
+def display_charts(df, module_key):
 
     if df.empty:
-        return empty_price_result(
-            "No Price Data"
+        return
+
+    st.markdown("### Analysis")
+
+    if module_key == "tracking_wo":
+
+        plant_col = find_column(
+            df,
+            ["woSite", "site", "plant"],
         )
 
-    df = df.copy()
+        status_col = find_column(
+            df,
+            ["systemStatus"],
+        )
 
-    df["Has Stock"] = (
-        df["Stock Quantity"].fillna(0).ne(0)
-        |
-        df["Stock Value USD"].fillna(0).ne(0)
-    )
+        c1, c2 = st.columns(2)
 
-    # If only one valuation exists, retain its price.
+        if plant_col:
 
-    if len(df) == 1:
+            with c1:
 
-        selected = df.iloc[0]
+                st.subheader("WO Records by Site")
 
-        status = "Single Valuation"
-
-        count = 1
-
-    else:
-
-        eligible = df[
-            df["Has Stock"]
-        ]
-
-        if len(eligible) == 1:
-
-            selected = eligible.iloc[0]
-
-            status = "Selected - Stock Available"
-
-            count = 1
-
-        elif len(eligible) > 1:
-
-            result = empty_price_result(
-                "Multiple Active Valuations - Review"
-            )
-
-            result["Selected Valuation Count"] = (
-                len(eligible)
-            )
-
-            return result
-
-        else:
-
-            if (
-                df["Stock Quantity"].isna().all()
-                and df["Stock Value USD"].isna().all()
-            ):
-
-                return empty_price_result(
-                    "Stock Data Missing"
+                chart_data = (
+                    df[plant_col]
+                    .fillna("Unknown")
+                    .value_counts()
+                    .head(15)
                 )
 
-            return empty_price_result(
-                "No Non-Zero Stock - Review"
-            )
+                st.bar_chart(chart_data)
 
-    return {
+        if status_col:
 
-        "Material Price USD": selected.get(
-            "Material Price USD"
-        ),
+            with c2:
 
-        "Valuation Type": selected.get(
-            "Valuation Type"
-        ),
+                st.subheader("System Status")
 
-        "Stock Quantity": selected.get(
-            "Stock Quantity"
-        ),
-
-        "Stock Value USD": selected.get(
-            "Stock Value USD"
-        ),
-
-        "Company Code": selected.get(
-            "Company Code"
-        ),
-
-        "Price Controller": selected.get(
-            "Price Controller"
-        ),
-
-        "Price Selection Status": status,
-
-        "Selected Valuation Count": count
-    }
-
-
-# ============================================================
-# 16. PROCESS MATERIAL PRICE
-# ============================================================
-
-def process_material_price(
-    material_number,
-    plant_code,
-    country
-):
-
-    result = {
-        "Material Number": str(material_number),
-        "Plant Code": str(plant_code)
-    }
-
-    try:
-
-        raw_data = get_material_price(
-            material_number,
-            country,
-            plant_code
-        )
-
-        price_df = normalize_price(
-            raw_data
-        )
-
-        selected = select_price(
-            price_df
-        )
-
-        result.update(selected)
-
-        if not price_df.empty:
-
-            price_df["Material Number"] = (
-                str(material_number)
-            )
-
-            price_df["Plant Code"] = (
-                str(plant_code)
-            )
-
-        return result, price_df, None
-
-    except Exception as error:
-
-        result.update(
-            empty_price_result("API Error")
-        )
-
-        error_info = {
-            "Material Number": str(material_number),
-            "Plant Code": str(plant_code),
-            "Error": str(error)
-        }
-
-        return (
-            result,
-            pd.DataFrame(),
-            error_info
-        )
-
-
-# ============================================================
-# 17. BATCH MATERIAL PRICE RETRIEVAL
-# ============================================================
-
-def retrieve_all_prices(
-    availability_df,
-    country,
-    max_workers=2
-):
-
-    unique_materials = (
-        availability_df[
-            [
-                "Material Number",
-                "Plant Code"
-            ]
-        ]
-        .drop_duplicates()
-        .reset_index(drop=True)
-    )
-
-    total = len(unique_materials)
-
-    results = []
-    valuations = []
-    errors = []
-
-    progress = st.progress(0)
-
-    status = st.empty()
-
-    completed = 0
-
-    with ThreadPoolExecutor(
-        max_workers=max_workers
-    ) as executor:
-
-        futures = {}
-
-        for _, row in unique_materials.iterrows():
-
-            future = executor.submit(
-                process_material_price,
-                row["Material Number"],
-                row["Plant Code"],
-                country
-            )
-
-            futures[future] = (
-                row["Material Number"],
-                row["Plant Code"]
-            )
-
-        for future in as_completed(futures):
-
-            try:
-
-                result, valuation_df, error = (
-                    future.result()
+                chart_data = (
+                    df[status_col]
+                    .fillna("Unknown")
+                    .value_counts()
+                    .head(15)
                 )
 
-                results.append(result)
+                st.bar_chart(chart_data)
 
-                if not valuation_df.empty:
-                    valuations.append(valuation_df)
+    elif module_key == "material_overview":
 
-                if error:
-                    errors.append(error)
+        plant_col = find_column(
+            df,
+            ["plant", "plantName"],
+        )
 
-            except Exception as error:
+        fasd_col = find_column(
+            df,
+            ["fasd"],
+        )
 
-                material, plant = futures[future]
+        c1, c2 = st.columns(2)
 
-                result = {
-                    "Material Number": str(material),
-                    "Plant Code": str(plant)
-                }
+        if plant_col:
 
-                result.update(
-                    empty_price_result("API Error")
+            with c1:
+
+                st.subheader("Materials by Plant")
+
+                chart_data = (
+                    df[plant_col]
+                    .fillna("Unknown")
+                    .value_counts()
+                    .head(15)
                 )
 
-                results.append(result)
+                st.bar_chart(chart_data)
 
-                errors.append({
-                    "Material Number": str(material),
-                    "Plant Code": str(plant),
-                    "Error": str(error)
-                })
+        if fasd_col:
 
-            completed += 1
+            with c2:
 
-            progress.progress(
-                completed / max(total, 1)
-            )
+                st.subheader("FASD Distribution")
 
-            status.caption(
-                f"Processed {completed:,} "
-                f"of {total:,} material/plant combinations"
-            )
+                chart_data = (
+                    df[fasd_col]
+                    .fillna("Unknown")
+                    .value_counts()
+                )
 
-    price_results = pd.DataFrame(results)
+                st.bar_chart(chart_data)
 
-    valuation_results = (
-        pd.concat(
-            valuations,
-            ignore_index=True
-        )
-        if valuations
-        else pd.DataFrame()
-    )
+    elif module_key == "mrp_review":
 
-    error_results = pd.DataFrame(errors)
-
-    return (
-        price_results,
-        valuation_results,
-        error_results
-    )
-
-
-# ============================================================
-# 18. MERGE MATERIAL PRICES
-# ============================================================
-
-def merge_prices(
-    availability_df,
-    price_results
-):
-
-    if price_results.empty:
-        return availability_df.copy()
-
-    return availability_df.merge(
-        price_results,
-        on=[
-            "Material Number",
-            "Plant Code"
-        ],
-        how="left",
-        validate="many_to_one"
-    )
-
-
-# ============================================================
-# 19. POSTGRESQL CONNECTION
-# ============================================================
-
-@st.cache_resource
-def get_engine(database_url):
-
-    return create_engine(
-        database_url,
-        pool_pre_ping=True,
-        pool_recycle=1800
-    )
-
-
-def json_safe(value):
-
-    if isinstance(value, dict):
-
-        return {
-            str(k): json_safe(v)
-            for k, v in value.items()
-        }
-
-    if isinstance(value, (list, tuple)):
-
-        return [
-            json_safe(v)
-            for v in value
-        ]
-
-    if isinstance(value, (datetime, pd.Timestamp)):
-        return value.isoformat()
-
-    if value is None:
-        return None
-
-    try:
-        if pd.isna(value):
-            return None
-    except (TypeError, ValueError):
-        pass
-
-    if hasattr(value, "item"):
-        return value.item()
-
-    return value
-
-
-# ============================================================
-# 20. SAVE TO POSTGRESQL
-# ============================================================
-
-def save_to_postgresql(
-    material_df,
-    valuation_df
-):
-
-    if not DATABASE_URL:
-        raise ValueError(
-            "DATABASE_URL is not configured."
+        recommendation_col = find_column(
+            df,
+            ["recommendation"],
         )
 
-    engine = get_engine(DATABASE_URL)
+        if recommendation_col:
 
-    with engine.begin() as conn:
+            st.subheader("MRP Recommendations")
 
-        conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS material_overview (
-                id BIGSERIAL PRIMARY KEY,
-                material_number TEXT NOT NULL,
-                plant_code TEXT NOT NULL,
-                record_json JSONB NOT NULL,
-                updated_at TIMESTAMPTZ DEFAULT NOW()
-            )
-        """))
-
-        conn.execute(text("""
-            CREATE TABLE IF NOT EXISTS material_valuations (
-                id BIGSERIAL PRIMARY KEY,
-                material_number TEXT NOT NULL,
-                plant_code TEXT NOT NULL,
-                valuation_json JSONB NOT NULL,
-                updated_at TIMESTAMPTZ DEFAULT NOW()
-            )
-        """))
-
-        # These are dedicated snapshot tables.
-        # Existing rows are replaced when saving.
-
-        conn.execute(
-            text("DELETE FROM material_overview")
-        )
-
-        conn.execute(
-            text("DELETE FROM material_valuations")
-        )
-
-        if not material_df.empty:
-
-            records = []
-
-            for row in material_df.to_dict(
-                orient="records"
-            ):
-
-                clean = json_safe(row)
-
-                records.append({
-
-                    "material_number": str(
-                        clean["Material Number"]
-                    ),
-
-                    "plant_code": str(
-                        clean["Plant Code"]
-                    ),
-
-                    "record_json": json.dumps(clean)
-                })
-
-            conn.execute(
-                text("""
-                    INSERT INTO material_overview (
-                        material_number,
-                        plant_code,
-                        record_json
-                    )
-                    VALUES (
-                        :material_number,
-                        :plant_code,
-                        CAST(:record_json AS JSONB)
-                    )
-                """),
-                records
+            chart_data = (
+                df[recommendation_col]
+                .fillna("Unknown")
+                .value_counts()
+                .head(15)
             )
 
-        if not valuation_df.empty:
-
-            records = []
-
-            for row in valuation_df.to_dict(
-                orient="records"
-            ):
-
-                clean = json_safe(row)
-
-                records.append({
-
-                    "material_number": str(
-                        clean["Material Number"]
-                    ),
-
-                    "plant_code": str(
-                        clean["Plant Code"]
-                    ),
-
-                    "valuation_json": json.dumps(clean)
-                })
-
-            conn.execute(
-                text("""
-                    INSERT INTO material_valuations (
-                        material_number,
-                        plant_code,
-                        valuation_json
-                    )
-                    VALUES (
-                        :material_number,
-                        :plant_code,
-                        CAST(:valuation_json AS JSONB)
-                    )
-                """),
-                records
-            )
+            st.bar_chart(chart_data)
 
 
 # ============================================================
-# 21. READ POSTGRESQL
+# 11. EXCEL AND CSV EXPORT
 # ============================================================
 
-def read_postgresql():
+def dataframe_to_excel(df):
 
-    if not DATABASE_URL:
-        raise ValueError(
-            "DATABASE_URL is not configured."
-        )
-
-    engine = get_engine(DATABASE_URL)
-
-    with engine.connect() as conn:
-
-        rows = conn.execute(text("""
-            SELECT record_json
-            FROM material_overview
-            ORDER BY id
-        """)).fetchall()
-
-    return pd.json_normalize(
-        [row[0] for row in rows]
-    )
-
-
-# ============================================================
-# 22. EXCEL EXPORT
-# ============================================================
-
-def export_excel(
-    material_df,
-    valuation_df,
-    error_df
-):
-
-    output = BytesIO()
-
-    sheets = {
-        "Material Overview": material_df,
-        "All Valuations": valuation_df,
-        "API Errors": error_df
-    }
+    output = io.BytesIO()
 
     with pd.ExcelWriter(
         output,
-        engine="openpyxl"
+        engine="openpyxl",
     ) as writer:
 
-        for sheet_name, df in sheets.items():
+        # Excel worksheet maximum: 1,048,576 rows.
+        # Reserve one row for column headers.
+        max_rows = 1048575
+
+        if df.empty:
 
             df.to_excel(
                 writer,
-                sheet_name=sheet_name,
-                index=False
+                sheet_name="Data",
+                index=False,
             )
 
-            ws = writer.sheets[sheet_name]
+        else:
 
-            ws.freeze_panes = "A2"
-            ws.auto_filter.ref = ws.dimensions
+            for index, start in enumerate(
+                range(0, len(df), max_rows)
+            ):
 
-            for column_cells in ws.columns:
+                chunk = df.iloc[
+                    start:start + max_rows
+                ]
 
-                letter = column_cells[0].column_letter
-
-                max_length = max(
-                    len(str(cell.value or ""))
-                    for cell in column_cells
+                sheet_name = (
+                    f"Data_{index + 1}"
                 )
 
-                ws.column_dimensions[
-                    letter
-                ].width = min(
-                    max(max_length + 3, 15),
-                    65
+                chunk.to_excel(
+                    writer,
+                    sheet_name=sheet_name,
+                    index=False,
                 )
 
     return output.getvalue()
 
 
+def display_export(df, module_key):
+
+    if df.empty:
+        return
+
+    st.markdown("### Export")
+
+    c1, c2 = st.columns(2)
+
+    with c1:
+
+        csv_data = df.to_csv(
+            index=False
+        ).encode("utf-8-sig")
+
+        st.download_button(
+            "Download CSV",
+            data=csv_data,
+            file_name=f"{module_key}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+    with c2:
+
+        if st.button(
+            "Prepare Excel Export",
+            key=f"prepare_{module_key}",
+            use_container_width=True,
+        ):
+
+            with st.spinner(
+                "Generating Excel file..."
+            ):
+
+                st.session_state[
+                    f"excel_{module_key}"
+                ] = dataframe_to_excel(df)
+
+        excel_data = st.session_state.get(
+            f"excel_{module_key}"
+        )
+
+        if excel_data:
+
+            st.download_button(
+                "Download Excel",
+                data=excel_data,
+                file_name=f"{module_key}.xlsx",
+                mime=(
+                    "application/vnd.openxmlformats-"
+                    "officedocument.spreadsheetml.sheet"
+                ),
+                use_container_width=True,
+            )
+
+
 # ============================================================
-# 23. SESSION STATE
+# 12. DATA REFRESH
 # ============================================================
 
-defaults = {
-    "availability_df": pd.DataFrame(),
-    "material_df": pd.DataFrame(),
-    "valuation_df": pd.DataFrame(),
-    "error_df": pd.DataFrame(),
-    "sql_df": pd.DataFrame(),
-    "last_refresh": None,
-    "last_country": None
-}
+def refresh_module(
+    module_name,
+    page_size,
+    pagination_mode,
+    page_start,
+    page_field,
+    size_field,
+):
 
-for key, value in defaults.items():
+    config = MODULES[module_name]
 
-    if key not in st.session_state:
-        st.session_state[key] = value
+    module_key = config["key"]
+
+    if not config["endpoint"]:
+
+        st.warning(
+            f"The API endpoint for {module_name} "
+            "has not been configured."
+        )
+
+        return
+
+    progress = st.progress(0)
+
+    status = st.empty()
+
+    def update_progress(current, total):
+
+        if total and total > 0:
+
+            ratio = min(
+                current / total,
+                1.0,
+            )
+
+            progress.progress(ratio)
+
+            status.info(
+                f"Retrieved {current:,} "
+                f"of {total:,} records"
+            )
+
+        else:
+
+            status.info(
+                f"Retrieved {current:,} records"
+            )
+
+    try:
+
+        with st.spinner(
+            f"Refreshing {module_name}..."
+        ):
+
+            records = fetch_all_records(
+                module_config=config,
+                page_size=page_size,
+                pagination_mode=pagination_mode,
+                page_start=page_start,
+                page_field=page_field,
+                size_field=size_field,
+                progress_callback=update_progress,
+            )
+
+            saved = save_records(
+                module=module_key,
+                records=records,
+                replace_existing=True,
+            )
+
+        progress.progress(1.0)
+
+        status.success(
+            f"{module_name} refreshed successfully. "
+            f"{saved:,} records saved."
+        )
+
+        st.session_state.pop(
+            f"excel_{module_key}",
+            None,
+        )
+
+        st.cache_data.clear()
+
+    except Exception as error:
+
+        progress.empty()
+
+        status.error(
+            f"Refresh failed: {error}"
+        )
+
+        logger.exception(
+            "Failed to refresh %s",
+            module_name,
+        )
 
 
 # ============================================================
-# 24. SIDEBAR
+# 13. SIDEBAR
 # ============================================================
 
-with st.sidebar:
+def display_sidebar():
 
-    st.header("Configuration")
-
-    country = st.selectbox(
-        "Country",
-        ["Angola"]
+    st.sidebar.title(
+        "⚙️ Configuration"
     )
 
-    page_size = st.number_input(
-        "Records Per API Page",
-        min_value=1,
-        max_value=500,
-        value=25,
-        step=25
+    st.sidebar.markdown(
+        "**Data Source:** Remote REST API"
     )
 
-    max_pages = st.number_input(
-        "Maximum Pages",
-        min_value=1,
-        max_value=10000,
-        value=1000,
-        step=100
+    st.sidebar.markdown(
+        f"**Country:** {COUNTRY}"
     )
 
-    max_workers = st.slider(
-        "Parallel Price API Requests",
-        min_value=1,
-        max_value=5,
-        value=2
+    st.sidebar.divider()
+
+    st.sidebar.subheader(
+        "API Pagination"
+    )
+
+    pagination_mode = st.sidebar.selectbox(
+        "Pagination mode",
+        ["page", "offset", "none"],
+        index=0,
+    )
+
+    page_size = st.sidebar.selectbox(
+        "Records per request",
+        [25, 50, 100, 250, 500],
+        index=2,
+    )
+
+    page_start = st.sidebar.number_input(
+        "Starting page",
+        min_value=0,
+        max_value=1,
+        value=0,
+    )
+
+    page_field = st.sidebar.text_input(
+        "Page parameter",
+        value="page",
+    )
+
+    size_field = st.sidebar.text_input(
+        "Page size parameter",
+        value="size",
+    )
+
+    st.sidebar.caption(
+        "Match these settings to the actual API "
+        "request payload."
+    )
+
+    st.sidebar.divider()
+
+    st.sidebar.subheader(
+        "Database Status"
+    )
+
+    try:
+
+        stats = get_database_statistics()
+
+        for name, config in MODULES.items():
+
+            key = config["key"]
+
+            info = stats.get(
+                key,
+                {},
+            )
+
+            count = info.get(
+                "records",
+                0,
+            )
+
+            st.sidebar.write(
+                f"{name}: {count:,}"
+            )
+
+    except Exception as error:
+
+        st.sidebar.error(
+            f"Database unavailable: {error}"
+        )
+
+    return {
+        "page_size": page_size,
+        "pagination_mode": pagination_mode,
+        "page_start": page_start,
+        "page_field": page_field,
+        "size_field": size_field,
+    }
+
+
+# ============================================================
+# 14. MODULE PAGE
+# ============================================================
+
+def display_module(
+    module_name,
+    settings,
+):
+
+    config = MODULES[module_name]
+
+    module_key = config["key"]
+
+    st.header(module_name)
+
+    c1, c2 = st.columns(
+        [1, 4]
+    )
+
+    with c1:
+
+        if st.button(
+            "🔄 Refresh Data",
+            key=f"refresh_{module_key}",
+            use_container_width=True,
+        ):
+
+            refresh_module(
+                module_name=module_name,
+                **settings,
+            )
+
+    with c2:
+
+        st.caption(
+            "Data is loaded from PostgreSQL. "
+            "Use Refresh Data to synchronize with the API."
+        )
+
+    if not config["endpoint"]:
+
+        st.info(
+            "The endpoint for this module "
+            "must be configured before API refresh."
+        )
+
+    try:
+
+        df = load_records(module_key)
+
+    except Exception as error:
+
+        st.error(
+            f"Could not load stored data: {error}"
+        )
+
+        return
+
+    if df.empty:
+
+        st.warning(
+            "No data available for this module."
+        )
+
+        return
+
+    df = clean_dataframe(df)
+
+    filtered_df = apply_filters(
+        df,
+        module_key,
+    )
+
+    st.divider()
+
+    display_kpis(
+        filtered_df,
+        module_key,
+    )
+
+    st.divider()
+
+    display_charts(
+        filtered_df,
+        module_key,
+    )
+
+    st.divider()
+
+    st.subheader(
+        "Detailed Records"
     )
 
     st.caption(
-        "Recommended initial settings: "
-        "25 records per page and 2 parallel requests."
+        f"Showing {len(filtered_df):,} "
+        f"of {len(df):,} stored records"
     )
 
-    st.divider()
-
-    st.info(
-        f"Authentication: {AUTH_METHOD.upper()}"
+    st.dataframe(
+        filtered_df,
+        use_container_width=True,
+        hide_index=True,
+        height=550,
     )
 
-    st.caption("Availability API")
-    st.code("/api/v1/material/availability-on-stock")
+    display_export(
+        filtered_df,
+        module_key,
+    )
 
-    st.caption("Material Price API")
-    st.code("/api/v1/material/material-price")
 
-    if st.session_state["last_refresh"]:
+# ============================================================
+# 15. API PAYLOAD CONFIGURATION
+# ============================================================
 
-        st.success("Last synchronization")
+def display_api_configuration():
 
-        st.caption(
-            st.session_state["last_refresh"]
-        )
-
-    st.divider()
-
-    if st.button(
-        "Clear Session Data",
-        use_container_width=True
+    with st.sidebar.expander(
+        "Advanced API Configuration",
+        expanded=False,
     ):
 
-        for key, value in defaults.items():
-            st.session_state[key] = value
-
-        st.rerun()
-
-
-# ============================================================
-# 25. APPLICATION TABS
-# ============================================================
-
-tab1, tab2, tab3, tab4 = st.tabs([
-    "Material Overview",
-    "Material Prices",
-    "PostgreSQL Database",
-    "API Diagnostics"
-])
-
-
-# ============================================================
-# TAB 1 - MATERIAL OVERVIEW
-# ============================================================
-
-with tab1:
-
-    st.subheader(
-        "Material Availability and Price Overview"
-    )
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-
-        retrieve_all = st.button(
-            "Retrieve All Materials and Prices",
-            type="primary",
-            use_container_width=True
+        st.caption(
+            "Use the JSON body from the browser's "
+            "Network > Payload tab."
         )
 
-    with col2:
+        for name, config in MODULES.items():
 
-        retrieve_list = st.button(
-            "Retrieve Material List Only",
-            use_container_width=True
-        )
+            key = config["key"]
 
-    if retrieve_all or retrieve_list:
+            endpoint = st.text_input(
+                f"{name} endpoint",
+                value=config["endpoint"],
+                key=f"endpoint_{key}",
+            )
 
-        try:
+            config["endpoint"] = endpoint
 
-            with st.spinner(
-                "Retrieving material availability..."
-            ):
+            method = st.selectbox(
+                f"{name} method",
+                ["POST", "GET"],
+                index=(
+                    0 if config["method"] == "POST"
+                    else 1
+                ),
+                key=f"method_{key}",
+            )
 
-                availability_df = get_all_materials(
-                    country=country,
-                    page_size=int(page_size),
-                    max_pages=int(max_pages)
+            config["method"] = method
+
+            payload_text = st.text_area(
+                f"{name} JSON payload",
+                value=json.dumps(
+                    config["payload"],
+                    indent=2,
+                ),
+                key=f"payload_{key}",
+                height=100,
+            )
+
+            try:
+
+                parsed = json.loads(
+                    payload_text
                 )
 
-            if availability_df.empty:
-
-                st.warning(
-                    "No material records returned. "
-                    "Check the API response and filters."
-                )
-
-            else:
-
-                st.session_state[
-                    "availability_df"
-                ] = availability_df
-
-                st.success(
-                    f"Retrieved {len(availability_df):,} "
-                    "material availability rows."
-                )
-
-                if retrieve_all:
-
-                    with st.spinner(
-                        "Retrieving material prices..."
-                    ):
-
-                        (
-                            price_results,
-                            valuation_df,
-                            error_df
-                        ) = retrieve_all_prices(
-                            availability_df,
-                            country,
-                            max_workers
-                        )
-
-                    material_df = merge_prices(
-                        availability_df,
-                        price_results
+                if not isinstance(parsed, dict):
+                    raise ValueError(
+                        "Payload must be a JSON object."
                     )
 
-                    st.session_state[
-                        "material_df"
-                    ] = material_df
+                config["payload"] = parsed
 
-                    st.session_state[
-                        "valuation_df"
-                    ] = valuation_df
+            except Exception as error:
 
-                    st.session_state[
-                        "error_df"
-                    ] = error_df
-
-                else:
-
-                    st.session_state[
-                        "material_df"
-                    ] = availability_df
-
-                    st.session_state[
-                        "valuation_df"
-                    ] = pd.DataFrame()
-
-                    st.session_state[
-                        "error_df"
-                    ] = pd.DataFrame()
-
-                st.session_state[
-                    "last_refresh"
-                ] = datetime.now(
-                    timezone.utc
-                ).strftime(
-                    "%Y-%m-%d %H:%M:%S UTC"
+                st.warning(
+                    f"Invalid payload for {name}: {error}"
                 )
-
-                st.session_state[
-                    "last_country"
-                ] = country
-
-        except APIError as error:
-
-            st.error(str(error))
-
-            st.warning(
-                "Check the complete currentFilters JSON "
-                "in Chrome DevTools > Payload > View source."
-            )
-
-        except Exception as error:
-
-            st.error(
-                f"Material retrieval failed: {error}"
-            )
-
-    # ========================================================
-    # MATERIAL TABLE
-    # ========================================================
-
-    material_df = st.session_state[
-        "material_df"
-    ].copy()
-
-    if not material_df.empty:
-
-        st.divider()
-
-        col1, col2, col3 = st.columns(3)
-
-        with col1:
-
-            material_search = st.text_input(
-                "Search Material Number"
-            )
-
-        with col2:
-
-            plant_options = sorted(
-                material_df[
-                    "Plant Code"
-                ].dropna().unique().tolist()
-            )
-
-            selected_plants = st.multiselect(
-                "Plant Code",
-                plant_options,
-                default=plant_options
-            )
-
-        with col3:
-
-            if "Price Selection Status" in material_df.columns:
-
-                status_options = sorted(
-                    material_df[
-                        "Price Selection Status"
-                    ].dropna().unique().tolist()
-                )
-
-                selected_statuses = st.multiselect(
-                    "Price Selection Status",
-                    status_options,
-                    default=status_options
-                )
-
-            else:
-                selected_statuses = []
-
-        filtered_df = material_df.copy()
-
-        if material_search:
-
-            filtered_df = filtered_df[
-                filtered_df[
-                    "Material Number"
-                ].astype(str).str.contains(
-                    material_search,
-                    case=False,
-                    regex=False
-                )
-            ]
-
-        filtered_df = filtered_df[
-            filtered_df[
-                "Plant Code"
-            ].isin(selected_plants)
-        ]
-
-        if "Price Selection Status" in filtered_df.columns:
-
-            filtered_df = filtered_df[
-                filtered_df[
-                    "Price Selection Status"
-                ].isin(selected_statuses)
-            ]
-
-        # ====================================================
-        # KPI CARDS
-        # ====================================================
-
-        kpi1, kpi2, kpi3, kpi4 = st.columns(4)
-
-        with kpi1:
-
-            st.metric(
-                "Material Rows",
-                f"{len(filtered_df):,}"
-            )
-
-        with kpi2:
-
-            st.metric(
-                "Unique Materials",
-                f"{filtered_df['Material Number'].nunique():,}"
-            )
-
-        with kpi3:
-
-            priced_count = (
-                filtered_df[
-                    "Material Price USD"
-                ].notna().sum()
-                if "Material Price USD" in filtered_df.columns
-                else 0
-            )
-
-            st.metric(
-                "Rows With Price",
-                f"{priced_count:,}"
-            )
-
-        with kpi4:
-
-            if "Stock Value USD" in filtered_df.columns:
-
-                unique_stock = filtered_df.drop_duplicates(
-                    subset=[
-                        "Material Number",
-                        "Plant Code"
-                    ]
-                )
-
-                total_value = (
-                    unique_stock[
-                        "Stock Value USD"
-                    ].sum()
-                )
-
-            else:
-                total_value = 0
-
-            st.metric(
-                "Selected Stock Value USD",
-                f"{total_value:,.2f}"
-            )
-
-        # ====================================================
-        # DISPLAY COLUMNS
-        # ====================================================
-
-        preferred_columns = [
-            "Material Number",
-            "Material Description",
-            "Manufacturer Name",
-            "Manufacturer P/N",
-            "Material Group",
-            "Material Discipline",
-            "Unit",
-            "Material Regime",
-            "Criticality",
-            "Plant Code",
-            "Plant",
-            "Critical Part",
-            "Storage Bin",
-            "FASD",
-            "Availability Status",
-            "Blocking Status",
-            "Material Price USD",
-            "Valuation Type",
-            "Stock Quantity",
-            "Stock Value USD",
-            "Price Controller",
-            "Company Code",
-            "Price Selection Status",
-            "Selected Valuation Count"
-        ]
-
-        ordered_columns = [
-            col
-            for col in preferred_columns
-            if col in filtered_df.columns
-        ]
-
-        other_columns = [
-            col
-            for col in filtered_df.columns
-            if col not in ordered_columns
-        ]
-
-        filtered_df = filtered_df[
-            ordered_columns + other_columns
-        ]
-
-        st.dataframe(
-            filtered_df,
-            use_container_width=True,
-            hide_index=True,
-            height=650
-        )
-
-        excel_data = export_excel(
-            filtered_df,
-            st.session_state["valuation_df"],
-            st.session_state["error_df"]
-        )
-
-        st.download_button(
-            "Download Material Overview With Prices",
-            data=excel_data,
-            file_name="Material_Stock_Price_Overview.xlsx",
-            mime=(
-                "application/vnd.openxmlformats-officedocument."
-                "spreadsheetml.sheet"
-            ),
-            use_container_width=True
-        )
-
-    else:
-
-        st.info(
-            "Click 'Retrieve All Materials and Prices' "
-            "to load the material database."
-        )
 
 
 # ============================================================
-# TAB 2 - MATERIAL PRICES
+# 16. MAIN APPLICATION
 # ============================================================
 
-with tab2:
+def main():
 
-    st.subheader(
-        "Material Price Valuation Details"
+    st.title(
+        "📊 Maintenance & Material Management"
     )
 
-    valuation_df = st.session_state[
-        "valuation_df"
-    ].copy()
-
-    if not valuation_df.empty:
-
-        materials = sorted(
-            valuation_df[
-                "Material Number"
-            ].dropna().unique().tolist()
-        )
-
-        selected_material = st.selectbox(
-            "Select Material Number",
-            materials
-        )
-
-        selected_df = valuation_df[
-            valuation_df[
-                "Material Number"
-            ] == selected_material
-        ].copy()
-
-        selected_df["Has Stock"] = (
-            selected_df[
-                "Stock Quantity"
-            ].fillna(0).ne(0)
-            |
-            selected_df[
-                "Stock Value USD"
-            ].fillna(0).ne(0)
-        )
-
-        st.dataframe(
-            selected_df,
-            use_container_width=True,
-            hide_index=True
-        )
-
-        st.metric(
-            "Valuations With Stock",
-            int(
-                selected_df["Has Stock"].sum()
-            )
-        )
-
-    else:
-
-        st.info(
-            "No material valuation records loaded."
-        )
-
-
-# ============================================================
-# TAB 3 - POSTGRESQL DATABASE
-# ============================================================
-
-with tab3:
-
-    st.subheader(
-        "PostgreSQL Material Database"
+    st.caption(
+        "Work Orders | Material Overview | "
+        "MRP | Purchase Requisitions | Purchase Orders"
     )
 
     if not DATABASE_URL:
 
-        st.warning(
-            "DATABASE_URL is not configured "
-            "in Streamlit Secrets."
+        st.error(
+            "DATABASE_URL is not configured. "
+            "Add a PostgreSQL connection string "
+            "to Streamlit secrets."
         )
 
-    else:
+        st.stop()
 
-        col1, col2 = st.columns(2)
+    settings = display_sidebar()
 
-        with col1:
+    display_api_configuration()
 
-            save_sql = st.button(
-                "Save Current Data to PostgreSQL",
-                use_container_width=True
-            )
-
-        with col2:
-
-            read_sql = st.button(
-                "Read PostgreSQL Data",
-                use_container_width=True
-            )
-
-        if save_sql:
-
-            material_df = st.session_state[
-                "material_df"
-            ]
-
-            valuation_df = st.session_state[
-                "valuation_df"
-            ]
-
-            if material_df.empty:
-
-                st.warning(
-                    "Retrieve material data first."
-                )
-
-            else:
-
-                try:
-
-                    with st.spinner(
-                        "Saving material data..."
-                    ):
-
-                        save_to_postgresql(
-                            material_df,
-                            valuation_df
-                        )
-
-                    st.success(
-                        "Material data saved successfully "
-                        "to PostgreSQL."
-                    )
-
-                except Exception as error:
-
-                    st.error(str(error))
-
-        if read_sql:
-
-            try:
-
-                with st.spinner(
-                    "Reading PostgreSQL database..."
-                ):
-
-                    st.session_state[
-                        "sql_df"
-                    ] = read_postgresql()
-
-            except Exception as error:
-
-                st.error(str(error))
-
-        sql_df = st.session_state["sql_df"]
-
-        if not sql_df.empty:
-
-            st.metric(
-                "SQL Material Rows",
-                len(sql_df)
-            )
-
-            st.dataframe(
-                sql_df,
-                use_container_width=True,
-                hide_index=True
-            )
-
-
-# ============================================================
-# TAB 4 - API DIAGNOSTICS
-# ============================================================
-
-with tab4:
-
-    st.subheader("API Diagnostics")
-
-    st.markdown(
-        """
-        ### Material Availability API
-
-        **Method:** POST
-
-        **Endpoint:** `/api/v1/material/availability-on-stock`
-
-        The request contains:
-
-        - `apiName`
-        - `count`
-        - `country`
-        - `currentFilters`
-        - `offset`
-        - `sortColumn`
-        - `sortDirection`
-        - `viewName`
-
-        ### Material Price API
-
-        **Method:** GET
-
-        **Endpoint:** `/api/v1/material/material-price`
-
-        Parameters:
-
-        - `materialNumber`
-        - `country`
-        - `plantId`
-
-        ### Material Price Selection
-
-        A valuation qualifies when:
-
-        **Stock Quantity != 0 OR Stock Value != 0**
-
-        If multiple valuations qualify, the price is
-        flagged for review.
-
-        ### Authentication
-
-        HTTP 401 or 403 requires valid API authorization.
-
-        HTTP 500 requires checking the complete POST payload
-        and, if necessary, the corporate API server logs.
-        """
+    tabs = st.tabs(
+        list(MODULES.keys())
     )
 
-    st.divider()
+    for tab, module_name in zip(
+        tabs,
+        MODULES.keys(),
+    ):
 
-    st.markdown("### Current Availability Payload")
+        with tab:
 
-    try:
+            display_module(
+                module_name,
+                settings,
+            )
 
-        payload_preview = build_availability_payload(
-            country=country,
-            offset=0,
-            count=int(page_size)
-        )
 
-        st.json(payload_preview)
-
-    except Exception as error:
-
-        st.error(str(error))
-
-    st.divider()
-
-    error_df = st.session_state[
-        "error_df"
-    ]
-
-    if not error_df.empty:
-
-        st.warning(
-            f"{len(error_df)} material price requests failed."
-        )
-
-        st.dataframe(
-            error_df,
-            use_container_width=True,
-            hide_index=True
-        )
-
-        st.download_button(
-            "Download API Errors",
-            data=error_df.to_csv(
-                index=False
-            ).encode("utf-8"),
-            file_name="Material_Price_API_Errors.csv",
-            mime="text/csv"
-        )
-
-    else:
-
-        st.info(
-            "No material price API errors recorded."
-        )
+if __name__ == "__main__":
+    main()
