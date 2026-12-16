@@ -1,36 +1,57 @@
 import streamlit as st
 import pandas as pd
 import requests
+import json
 import re
+import time
+
 from io import BytesIO
 from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # ============================================================
-# STREAMLIT CONFIGURATION
+# 1. STREAMLIT CONFIGURATION
 # ============================================================
 
 st.set_page_config(
-    page_title="Material Management Overview",
+    page_title="Material Stock and Price Overview",
     page_icon="📦",
     layout="wide"
 )
 
-st.title("Material Management Overview")
+st.title("Material Stock and Price Overview")
+
+st.caption(
+    "Material availability, stock valuation, "
+    "selected material prices and PostgreSQL integration"
+)
 
 # ============================================================
-# API CONFIGURATION
+# 2. API CONFIGURATION
 # ============================================================
 
-BASE_URL = "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+BASE_URL = (
+    "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+)
 
-FLOC_API = f"{BASE_URL}/api/v1/material/floc-info"
+AVAILABILITY_API = (
+    f"{BASE_URL}/api/v1/material/availability-on-stock"
+)
 
-PRICE_API = f"{BASE_URL}/api/v1/material/material-price"
+PRICE_API = (
+    f"{BASE_URL}/api/v1/material/material-price"
+)
 
-TIMEOUT = 30
+FLOC_API = (
+    f"{BASE_URL}/api/v1/material/floc-info"
+)
+
+TIMEOUT = 60
 
 # ============================================================
-# STREAMLIT SECRETS
+# 3. STREAMLIT SECRETS
 # ============================================================
 
 def get_secret(name, default=""):
@@ -45,17 +66,60 @@ AUTH_METHOD = str(
 ).lower().strip()
 
 API_TOKEN = get_secret("API_TOKEN", "")
-API_KEY = get_secret("API_KEY", "")
-API_KEY_HEADER = get_secret("API_KEY_HEADER", "x-api-key")
-SESSION_COOKIE = get_secret("SESSION_COOKIE", "")
 
-TENANT_ID = get_secret("AZURE_TENANT_ID", "")
-CLIENT_ID = get_secret("AZURE_CLIENT_ID", "")
-CLIENT_SECRET = get_secret("AZURE_CLIENT_SECRET", "")
-API_SCOPE = get_secret("AZURE_API_SCOPE", "")
+API_KEY = get_secret("API_KEY", "")
+
+API_KEY_HEADER = get_secret(
+    "API_KEY_HEADER",
+    "x-api-key"
+)
+
+SESSION_COOKIE = get_secret(
+    "SESSION_COOKIE",
+    ""
+)
+
+TENANT_ID = get_secret(
+    "AZURE_TENANT_ID",
+    ""
+)
+
+CLIENT_ID = get_secret(
+    "AZURE_CLIENT_ID",
+    ""
+)
+
+CLIENT_SECRET = get_secret(
+    "AZURE_CLIENT_SECRET",
+    ""
+)
+
+API_SCOPE = get_secret(
+    "AZURE_API_SCOPE",
+    ""
+)
+
+DATABASE_URL = get_secret(
+    "DATABASE_URL",
+    ""
+)
+
+# The exact POST body must match the successful browser request.
+#
+# Example Streamlit Secrets:
+#
+# AVAILABILITY_PAYLOAD = '{"country":"Angola"}'
+#
+# If the browser sends additional filters or pagination,
+# include them in this JSON configuration.
+
+AVAILABILITY_PAYLOAD = get_secret(
+    "AVAILABILITY_PAYLOAD",
+    '{"country":"Angola"}'
+)
 
 # ============================================================
-# MICROSOFT ENTRA ID AUTHENTICATION
+# 4. MICROSOFT ENTRA ID AUTHENTICATION
 # ============================================================
 
 @st.cache_data(ttl=240, show_spinner=False)
@@ -72,6 +136,7 @@ def get_entra_token(
         client_secret,
         api_scope
     ]):
+
         raise ValueError(
             "Microsoft Entra ID configuration is incomplete."
         )
@@ -95,15 +160,16 @@ def get_entra_token(
     )
 
     if not response.ok:
+
         raise PermissionError(
             f"Microsoft Entra authentication failed: "
-            f"HTTP {response.status_code}. "
-            "Verify application permissions and API scope."
+            f"HTTP {response.status_code}."
         )
 
     token = response.json().get("access_token")
 
     if not token:
+
         raise RuntimeError(
             "Microsoft Entra ID did not return an access token."
         )
@@ -112,24 +178,28 @@ def get_entra_token(
 
 
 # ============================================================
-# AUTHENTICATION HEADERS
+# 5. AUTHENTICATION HEADERS
 # ============================================================
 
 def build_headers():
 
     headers = {
         "Accept": "application/json",
-        "User-Agent": "Streamlit-Material-Management/1.0"
+        "Content-Type": "application/json",
+        "User-Agent": "Streamlit-Material-Overview/1.0"
     }
 
     if AUTH_METHOD == "bearer":
 
         if not API_TOKEN:
+
             raise ValueError(
                 "Missing API_TOKEN in Streamlit Secrets."
             )
 
-        headers["Authorization"] = f"Bearer {API_TOKEN}"
+        headers["Authorization"] = (
+            f"Bearer {API_TOKEN}"
+        )
 
     elif AUTH_METHOD == "entra":
 
@@ -140,11 +210,14 @@ def build_headers():
             API_SCOPE
         )
 
-        headers["Authorization"] = f"Bearer {token}"
+        headers["Authorization"] = (
+            f"Bearer {token}"
+        )
 
     elif AUTH_METHOD == "api_key":
 
         if not API_KEY:
+
             raise ValueError(
                 "Missing API_KEY in Streamlit Secrets."
             )
@@ -154,6 +227,7 @@ def build_headers():
     elif AUTH_METHOD == "cookie":
 
         if not SESSION_COOKIE:
+
             raise ValueError(
                 "Missing SESSION_COOKIE in Streamlit Secrets."
             )
@@ -161,79 +235,148 @@ def build_headers():
         headers["Cookie"] = SESSION_COOKIE
 
     elif AUTH_METHOD == "none":
+
         pass
 
     else:
+
         raise ValueError(
-            f"Unsupported authentication method: {AUTH_METHOD}"
+            f"Unsupported AUTH_METHOD: {AUTH_METHOD}"
         )
 
     return headers
 
 
 # ============================================================
-# GENERIC API REQUEST
+# 6. HTTP SESSION
 # ============================================================
 
-def call_api(endpoint, params):
+def create_session():
 
-    response = requests.get(
-        endpoint,
-        headers=build_headers(),
-        params=params,
-        timeout=TIMEOUT,
-        allow_redirects=False
+    session = requests.Session()
+
+    retry_strategy = Retry(
+        total=2,
+        backoff_factor=1,
+        status_forcelist=[429, 502, 503, 504],
+        allowed_methods=["GET"]
     )
 
+    adapter = HTTPAdapter(
+        max_retries=retry_strategy,
+        pool_connections=10,
+        pool_maxsize=10
+    )
+
+    session.mount("https://", adapter)
+
+    return session
+
+
+# ============================================================
+# 7. GENERIC API REQUEST
+# ============================================================
+
+def call_api(
+    endpoint,
+    method="GET",
+    params=None,
+    payload=None
+):
+
+    headers = build_headers()
+
+    with create_session() as session:
+
+        if method.upper() == "POST":
+
+            response = session.post(
+                endpoint,
+                headers=headers,
+                params=params,
+                json=payload,
+                timeout=TIMEOUT,
+                allow_redirects=False
+            )
+
+        else:
+
+            response = session.get(
+                endpoint,
+                headers=headers,
+                params=params,
+                timeout=TIMEOUT,
+                allow_redirects=False
+            )
+
     if response.status_code == 401:
+
         raise PermissionError(
             "HTTP 401: Authentication failed. "
-            "Check the token, expiry, audience and permissions."
+            "Check the access token and API permissions."
         )
 
     if response.status_code == 403:
+
         raise PermissionError(
-            "HTTP 403: Access forbidden. "
-            "The API may require additional permissions "
-            "or access from the corporate network."
+            "HTTP 403: API access forbidden. "
+            "Check corporate network access, "
+            "token permissions and API authorization."
         )
 
-    if response.status_code in [301, 302, 303, 307, 308]:
+    if response.status_code in [
+        301, 302, 303, 307, 308
+    ]:
+
         raise PermissionError(
-            "The API redirected the request. "
-            "Interactive corporate SSO may be required."
+            "API redirected the request. "
+            "Interactive corporate authentication may be required."
         )
 
     response.raise_for_status()
 
     content_type = response.headers.get(
-        "Content-Type", ""
+        "Content-Type",
+        ""
     ).lower()
 
     if "json" not in content_type:
+
         raise ValueError(
-            "The API response is not JSON."
+            "The API did not return JSON. "
+            "Check the endpoint and authentication."
         )
 
     return response.json()
 
 
 # ============================================================
-# FUNCTIONAL LOCATION API
+# 8. MATERIAL AVAILABILITY API
 # ============================================================
 
-def get_floc_data(material_number, country):
+def get_material_availability():
 
-    params = {
-        "materialNumber": material_number,
-        "country": country
-    }
+    try:
 
-    return call_api(FLOC_API, params)
+        payload = json.loads(
+            AVAILABILITY_PAYLOAD
+        )
+
+    except json.JSONDecodeError:
+
+        raise ValueError(
+            "AVAILABILITY_PAYLOAD is not valid JSON."
+        )
+
+    return call_api(
+        endpoint=AVAILABILITY_API,
+        method="POST",
+        payload=payload
+    )
 
 
 # ============================================================
-# MATERIAL PRICE API
+# 9. MATERIAL PRICE API
 # ============================================================
 
 def get_material_price(
@@ -243,20 +386,29 @@ def get_material_price(
 ):
 
     params = {
-        "materialNumber": material_number,
+        "materialNumber": str(material_number),
         "country": country,
-        "plantId": plant_id
+        "plantId": str(plant_id)
     }
 
-    return call_api(PRICE_API, params)
+    return call_api(
+        endpoint=PRICE_API,
+        method="GET",
+        params=params
+    )
 
 
 # ============================================================
-# JSON NORMALIZATION
+# 10. JSON NORMALIZATION UTILITIES
 # ============================================================
 
-def normalize_key(key):
-    return re.sub(r"[^a-z0-9]", "", str(key).lower())
+def normalize_key(value):
+
+    return re.sub(
+        r"[^a-z0-9]",
+        "",
+        str(value).lower()
+    )
 
 
 def find_records(data, expected_fields):
@@ -271,42 +423,76 @@ def find_records(data, expected_fields):
         if not data:
             return []
 
-        if all(isinstance(item, dict) for item in data):
+        if all(
+            isinstance(item, dict)
+            for item in data
+        ):
 
-            if any(
+            matching = any(
                 expected.intersection(
-                    normalize_key(k) for k in item.keys()
+                    normalize_key(key)
+                    for key in item.keys()
                 )
                 for item in data
-            ):
+            )
+
+            if matching:
                 return data
 
         for item in data:
-            records = find_records(item, expected_fields)
-            if records:
-                return records
+
+            result = find_records(
+                item,
+                expected_fields
+            )
+
+            if result:
+                return result
 
     elif isinstance(data, dict):
 
         keys = {
-            normalize_key(k)
-            for k in data.keys()
+            normalize_key(key)
+            for key in data.keys()
         }
 
         if expected.intersection(keys):
             return [data]
 
+        preferred_keys = [
+            "data",
+            "items",
+            "results",
+            "content",
+            "records",
+            "materials",
+            "materialList",
+            "materialPrices"
+        ]
+
+        for key in preferred_keys:
+
+            if key in data:
+
+                result = find_records(
+                    data[key],
+                    expected_fields
+                )
+
+                if result:
+                    return result
+
         for value in data.values():
 
             if isinstance(value, (dict, list)):
 
-                records = find_records(
+                result = find_records(
                     value,
                     expected_fields
                 )
 
-                if records:
-                    return records
+                if result:
+                    return result
 
     return []
 
@@ -316,90 +502,152 @@ def standardize_columns(df, aliases):
     if df.empty:
         return df
 
-    rename_map = {}
-
-    normalized_aliases = {
+    alias_map = {
         normalize_key(alias): target
         for alias, target in aliases.items()
     }
+
+    rename_map = {}
 
     for column in df.columns:
 
         normalized = normalize_key(column)
 
-        if normalized in normalized_aliases:
-            rename_map[column] = normalized_aliases[normalized]
+        if normalized in alias_map:
+
+            rename_map[column] = (
+                alias_map[normalized]
+            )
 
     df = df.rename(columns=rename_map)
 
-    # Avoid duplicate column names after renaming
-    df = df.loc[:, ~df.columns.duplicated()]
+    df = df.loc[
+        :,
+        ~df.columns.duplicated()
+    ]
 
     return df
 
 
 # ============================================================
-# FUNCTIONAL LOCATION NORMALIZATION
+# 11. NORMALIZE MATERIAL AVAILABILITY
 # ============================================================
 
-def normalize_floc(data):
+def normalize_availability(data):
 
     records = find_records(
         data,
         [
-            "FLOCLabel",
-            "flocLabel",
-            "floc_label"
+            "materialNumber",
+            "materialNo",
+            "material",
+            "materialCode",
+            "plantCode",
+            "plantId"
         ]
     )
 
     if not records:
+
         return pd.DataFrame()
 
     df = pd.json_normalize(records)
 
     aliases = {
-        "FLOCLabel": "FLOCLabel",
-        "flocLabel": "FLOCLabel",
-        "floc_label": "FLOCLabel",
-        "FLOCCriticality": "FLOCCriticality",
-        "flocCriticality": "FLOCCriticality",
-        "floc_criticality": "FLOCCriticality"
+
+        "materialNumber": "Material Number",
+        "materialNo": "Material Number",
+        "materialCode": "Material Number",
+        "material": "Material Number",
+        "materialN": "Material Number",
+
+        "materialDescription": "Material Description",
+        "description": "Material Description",
+
+        "manufacturerName": "Manufacturer Name",
+        "manufacturer": "Manufacturer Name",
+
+        "manufacturerPN": "Manufacturer P/N",
+        "manufacturerPartNumber": "Manufacturer P/N",
+
+        "materialGroup": "Material Group",
+
+        "materialDiscipline": "Material Discipline",
+        "discipline": "Material Discipline",
+
+        "unit": "Unit",
+        "baseUnit": "Unit",
+
+        "materialRegime": "Material Regime",
+        "regime": "Material Regime",
+
+        "criticality": "Criticality",
+
+        "plantCode": "Plant Code",
+        "plantId": "Plant Code",
+
+        "plant": "Plant",
+
+        "criticalPart": "Critical Part",
+
+        "storageBin": "Storage Bin",
+
+        "fasd": "FASD",
+
+        "availabilityStatus": "Availability Status",
+
+        "blockingStatus": "Blocking Status"
     }
 
-    df = standardize_columns(df, aliases)
-
-    if "FLOCLabel" not in df.columns:
-        return pd.DataFrame()
-
-    df["FLOCLabel"] = (
-        df["FLOCLabel"]
-        .fillna("")
-        .astype(str)
+    df = standardize_columns(
+        df,
+        aliases
     )
 
-    df["Site"] = (
-        df["FLOCLabel"]
-        .str.split("/")
-        .str[0]
-        .str.upper()
+    if "Material Number" not in df.columns:
+
+        raise ValueError(
+            "Material Number column not found "
+            "in availability API response."
+        )
+
+    if "Plant Code" not in df.columns:
+
+        raise ValueError(
+            "Plant Code column not found "
+            "in availability API response."
+        )
+
+    df["Material Number"] = (
+        df["Material Number"]
+        .astype("string")
         .str.strip()
     )
 
-    if "FLOCCriticality" not in df.columns:
-        df["FLOCCriticality"] = "Not specified"
-
-    df["FLOCCriticality"] = (
-        df["FLOCCriticality"]
-        .fillna("Not specified")
-        .astype(str)
+    df["Plant Code"] = (
+        df["Plant Code"]
+        .astype("string")
+        .str.strip()
+        .str.upper()
     )
 
-    return df
+    df = df.dropna(
+        subset=[
+            "Material Number",
+            "Plant Code"
+        ]
+    )
+
+    df = df[
+        df["Material Number"].ne("") &
+        df["Plant Code"].ne("")
+    ]
+
+    return df.reset_index(drop=True)
 
 
 # ============================================================
-# NUMERIC CONVERSION
+# 12. NUMERIC CONVERSION
 # ============================================================
 
 def parse_number(value):
@@ -424,41 +672,61 @@ def parse_number(value):
     if not text_value:
         return float("nan")
 
-    # Support both 1,234.56 and 1.234,56 formats
     if "," in text_value and "." in text_value:
 
         if text_value.rfind(",") > text_value.rfind("."):
-            text_value = text_value.replace(".", "")
-            text_value = text_value.replace(",", ".")
+
+            text_value = (
+                text_value
+                .replace(".", "")
+                .replace(",", ".")
+            )
+
         else:
+
             text_value = text_value.replace(",", "")
 
     elif "," in text_value:
 
         parts = text_value.split(",")
 
-        if len(parts) == 2 and len(parts[-1]) <= 2:
-            text_value = text_value.replace(",", ".")
-        elif len(parts) == 2 and len(parts[-1]) == 3:
-            text_value = text_value.replace(",", "")
-        else:
+        if (
+            len(parts) == 2
+            and len(parts[-1]) <= 2
+        ):
+
             text_value = text_value.replace(",", ".")
 
-    elif "." in text_value:
+        elif (
+            len(parts) == 2
+            and len(parts[-1]) == 3
+        ):
+
+            text_value = text_value.replace(",", "")
+
+        else:
+
+            text_value = text_value.replace(",", ".")
+
+    elif text_value.count(".") > 1:
 
         parts = text_value.split(".")
 
-        if len(parts) > 2:
-            text_value = "".join(parts[:-1]) + "." + parts[-1]
+        text_value = (
+            "".join(parts[:-1])
+            + "."
+            + parts[-1]
+        )
 
     try:
         return float(text_value)
+
     except ValueError:
         return float("nan")
 
 
 # ============================================================
-# MATERIAL PRICE NORMALIZATION
+# 13. NORMALIZE MATERIAL PRICE
 # ============================================================
 
 def normalize_price(data):
@@ -466,47 +734,53 @@ def normalize_price(data):
     records = find_records(
         data,
         [
-            "companyCode",
             "valuationType",
             "stockQuantity",
             "stockValue",
-            "price",
+            "materialPrice",
             "prices",
             "priceController"
         ]
     )
 
     if not records:
+
         return pd.DataFrame()
 
     df = pd.json_normalize(records)
 
     aliases = {
+
         "companyCode": "Company Code",
-        "company_code": "Company Code",
+
         "plant": "Plant",
         "plantId": "Plant",
+        "plantCode": "Plant",
+
         "valuationType": "Valuation Type",
-        "valuation_type": "Valuation Type",
+
         "stockQuantity": "Stock Quantity",
-        "stock_quantity": "Stock Quantity",
-        "quantity": "Stock Quantity",
-        "prices": "Price USD",
-        "price": "Price USD",
-        "priceUSD": "Price USD",
-        "materialPrice": "Price USD",
+
+        "prices": "Material Price USD",
+        "price": "Material Price USD",
+        "priceUSD": "Material Price USD",
+        "materialPrice": "Material Price USD",
+
         "priceController": "Price Controller",
         "priceControl": "Price Controller",
+
         "stockValue": "Stock Value USD",
-        "stock_value": "Stock Value USD",
         "stockValueUSD": "Stock Value USD"
     }
 
-    df = standardize_columns(df, aliases)
+    df = standardize_columns(
+        df,
+        aliases
+    )
 
     numeric_columns = [
         "Stock Quantity",
-        "Price USD",
+        "Material Price USD",
         "Stock Value USD"
     ]
 
@@ -515,104 +789,623 @@ def normalize_price(data):
         if column not in df.columns:
             df[column] = float("nan")
 
-        df[column] = df[column].apply(parse_number)
+        df[column] = df[column].apply(
+            parse_number
+        )
+
+    if "Valuation Type" not in df.columns:
+        df["Valuation Type"] = None
+
+    if "Company Code" not in df.columns:
+        df["Company Code"] = None
+
+    if "Price Controller" not in df.columns:
+        df["Price Controller"] = None
 
     return df
 
 
 # ============================================================
-# PRICE SELECTION LOGIC
+# 14. PRICE SELECTION RULE
 # ============================================================
 
-def select_material_price(df):
+def select_price(df):
 
     if df.empty:
-        return df
+
+        return {
+            "Material Price USD": None,
+            "Valuation Type": None,
+            "Stock Quantity": None,
+            "Stock Value USD": None,
+            "Company Code": None,
+            "Price Controller": None,
+            "Price Selection Status": "No Price Data",
+            "Selected Valuation Count": 0
+        }
 
     df = df.copy()
 
-    quantity = df["Stock Quantity"].fillna(0)
-    stock_value = df["Stock Value USD"].fillna(0)
+    # Rule:
+    # Stock Quantity != 0 OR Stock Value != 0
+
+    quantity = df[
+        "Stock Quantity"
+    ].fillna(0)
+
+    stock_value = df[
+        "Stock Value USD"
+    ].fillna(0)
 
     df["Has Stock"] = (
-        quantity.ne(0) |
+        quantity.ne(0)
+        |
         stock_value.ne(0)
     )
 
-    # Do not treat missing stock information as confirmed zero
-    missing_stock_data = (
-        df["Stock Quantity"].isna() &
-        df["Stock Value USD"].isna()
-    )
-
-    df["Price Selection"] = "Not Selected"
-
-    # Select only records with non-zero quantity OR value
-    df.loc[
-        df["Has Stock"],
-        "Price Selection"
-    ] = "Selected"
-
-    # If only one valuation exists, select it
+    # If only one valuation exists, select it.
     if len(df) == 1:
-        df.loc[:, "Price Selection"] = "Selected"
 
-    # If multiple valuations have no stock, do not guess
-    elif not df["Has Stock"].any():
+        selected = df.iloc[0]
 
-        df.loc[
-            :,
-            "Price Selection"
-        ] = "No Stock - Review"
+        status = "Single Valuation"
 
-    # Flag unknown stock data
-    df.loc[
-        missing_stock_data & (len(df) > 1),
-        "Price Selection"
-    ] = "Stock Data Missing"
+        count = 1
 
-    return df
+    else:
+
+        eligible = df[
+            df["Has Stock"]
+        ].copy()
+
+        if len(eligible) == 1:
+
+            selected = eligible.iloc[0]
+
+            status = "Selected - Stock Available"
+
+            count = 1
+
+        elif len(eligible) > 1:
+
+            # Multiple qualifying valuations:
+            # do not arbitrarily choose one price.
+
+            return {
+                "Material Price USD": None,
+                "Valuation Type": None,
+                "Stock Quantity": None,
+                "Stock Value USD": None,
+                "Company Code": None,
+                "Price Controller": None,
+                "Price Selection Status": (
+                    "Multiple Active Valuations - Review"
+                ),
+                "Selected Valuation Count": len(eligible)
+            }
+
+        else:
+
+            return {
+                "Material Price USD": None,
+                "Valuation Type": None,
+                "Stock Quantity": None,
+                "Stock Value USD": None,
+                "Company Code": None,
+                "Price Controller": None,
+                "Price Selection Status": (
+                    "No Non-Zero Stock - Review"
+                ),
+                "Selected Valuation Count": 0
+            }
+
+    return {
+
+        "Material Price USD": selected.get(
+            "Material Price USD"
+        ),
+
+        "Valuation Type": selected.get(
+            "Valuation Type"
+        ),
+
+        "Stock Quantity": selected.get(
+            "Stock Quantity"
+        ),
+
+        "Stock Value USD": selected.get(
+            "Stock Value USD"
+        ),
+
+        "Company Code": selected.get(
+            "Company Code"
+        ),
+
+        "Price Controller": selected.get(
+            "Price Controller"
+        ),
+
+        "Price Selection Status": status,
+
+        "Selected Valuation Count": count
+    }
 
 
 # ============================================================
-# EXCEL EXPORT
+# 15. RETRIEVE PRICE FOR ONE MATERIAL + PLANT
+# ============================================================
+
+def process_material_price(
+    material_number,
+    plant_code,
+    country
+):
+
+    result = {
+        "Material Number": str(material_number),
+        "Plant Code": str(plant_code)
+    }
+
+    try:
+
+        raw_data = get_material_price(
+            material_number,
+            country,
+            plant_code
+        )
+
+        price_df = normalize_price(raw_data)
+
+        selected = select_price(price_df)
+
+        result.update(selected)
+
+        # Preserve every valuation for audit/review
+        if not price_df.empty:
+
+            price_df["Material Number"] = str(
+                material_number
+            )
+
+            price_df["Plant Code"] = str(
+                plant_code
+            )
+
+        return result, price_df, None
+
+    except Exception as error:
+
+        result.update({
+            "Material Price USD": None,
+            "Valuation Type": None,
+            "Stock Quantity": None,
+            "Stock Value USD": None,
+            "Company Code": None,
+            "Price Controller": None,
+            "Price Selection Status": "API Error",
+            "Selected Valuation Count": 0
+        })
+
+        error_info = {
+            "Material Number": str(material_number),
+            "Plant Code": str(plant_code),
+            "Error": str(error)
+        }
+
+        return result, pd.DataFrame(), error_info
+
+
+# ============================================================
+# 16. BATCH MATERIAL PRICE RETRIEVAL
+# ============================================================
+
+def retrieve_all_material_prices(
+    availability_df,
+    country,
+    max_workers=3
+):
+
+    # One API request per unique Material + Plant combination
+
+    unique_materials = (
+        availability_df[
+            [
+                "Material Number",
+                "Plant Code"
+            ]
+        ]
+        .drop_duplicates()
+        .reset_index(drop=True)
+    )
+
+    total = len(unique_materials)
+
+    results = []
+
+    all_valuations = []
+
+    errors = []
+
+    progress = st.progress(0)
+
+    status = st.empty()
+
+    completed = 0
+
+    with ThreadPoolExecutor(
+        max_workers=max_workers
+    ) as executor:
+
+        futures = {}
+
+        for _, row in unique_materials.iterrows():
+
+            future = executor.submit(
+                process_material_price,
+                row["Material Number"],
+                row["Plant Code"],
+                country
+            )
+
+            futures[future] = (
+                row["Material Number"],
+                row["Plant Code"]
+            )
+
+        for future in as_completed(futures):
+
+            try:
+
+                result, valuation_df, error = (
+                    future.result()
+                )
+
+                results.append(result)
+
+                if not valuation_df.empty:
+
+                    all_valuations.append(
+                        valuation_df
+                    )
+
+                if error:
+                    errors.append(error)
+
+            except Exception as error:
+
+                material, plant = futures[future]
+
+                errors.append({
+                    "Material Number": material,
+                    "Plant Code": plant,
+                    "Error": str(error)
+                })
+
+            completed += 1
+
+            progress.progress(
+                completed / max(total, 1)
+            )
+
+            status.write(
+                f"Processed {completed:,} "
+                f"of {total:,} material/plant combinations"
+            )
+
+    price_results = pd.DataFrame(results)
+
+    if all_valuations:
+
+        valuation_results = pd.concat(
+            all_valuations,
+            ignore_index=True
+        )
+
+    else:
+
+        valuation_results = pd.DataFrame()
+
+    error_results = pd.DataFrame(errors)
+
+    return (
+        price_results,
+        valuation_results,
+        error_results
+    )
+
+
+# ============================================================
+# 17. MERGE MATERIAL LIST WITH PRICES
+# ============================================================
+
+def merge_material_prices(
+    availability_df,
+    price_results
+):
+
+    if price_results.empty:
+
+        return availability_df.copy()
+
+    merged = availability_df.merge(
+        price_results,
+        on=[
+            "Material Number",
+            "Plant Code"
+        ],
+        how="left",
+        validate="many_to_one"
+    )
+
+    return merged
+
+
+# ============================================================
+# 18. POSTGRESQL CONNECTION
+# ============================================================
+
+@st.cache_resource
+def get_database_engine(database_url):
+
+    from sqlalchemy import create_engine
+
+    return create_engine(
+        database_url,
+        pool_pre_ping=True,
+        pool_recycle=1800
+    )
+
+
+# ============================================================
+# 19. SAVE MATERIAL DATA TO POSTGRESQL
+# ============================================================
+
+def save_to_postgresql(
+    material_df,
+    valuation_df
+):
+
+    if not DATABASE_URL:
+
+        raise ValueError(
+            "DATABASE_URL is not configured."
+        )
+
+    from sqlalchemy import text
+
+    engine = get_database_engine(
+        DATABASE_URL
+    )
+
+    # Store the complete material rows as JSONB.
+    # This preserves additional fields returned by the API
+    # without requiring a schema change for every new column.
+
+    material_records = []
+
+    for _, row in material_df.iterrows():
+
+        record = row.to_dict()
+
+        material_records.append({
+
+            "material_number": str(
+                row["Material Number"]
+            ),
+
+            "plant_code": str(
+                row["Plant Code"]
+            ),
+
+            "record_json": json.dumps(
+                record,
+                default=str,
+                allow_nan=False
+            ) if not any(
+                pd.isna(v)
+                for v in record.values()
+                if not isinstance(v, (list, dict))
+            ) else json.dumps(
+                {
+                    k: (
+                        None
+                        if (
+                            not isinstance(v, (list, dict))
+                            and pd.isna(v)
+                        )
+                        else v
+                    )
+                    for k, v in record.items()
+                },
+                default=str
+            )
+        })
+
+    with engine.begin() as conn:
+
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS material_overview (
+                id BIGSERIAL PRIMARY KEY,
+                material_number TEXT NOT NULL,
+                plant_code TEXT NOT NULL,
+                record_json JSONB NOT NULL,
+                updated_at TIMESTAMPTZ DEFAULT NOW()
+            )
+        """))
+
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS material_valuations (
+                id BIGSERIAL PRIMARY KEY,
+                material_number TEXT NOT NULL,
+                plant_code TEXT NOT NULL,
+                valuation_json JSONB NOT NULL,
+                updated_at TIMESTAMPTZ DEFAULT NOW()
+            )
+        """))
+
+        # Replace current snapshot atomically.
+        # This prevents duplicates after refreshing data.
+
+        conn.execute(
+            text("DELETE FROM material_overview")
+        )
+
+        conn.execute(
+            text("DELETE FROM material_valuations")
+        )
+
+        if material_records:
+
+            conn.execute(
+                text("""
+                    INSERT INTO material_overview (
+                        material_number,
+                        plant_code,
+                        record_json
+                    )
+                    VALUES (
+                        :material_number,
+                        :plant_code,
+                        CAST(:record_json AS JSONB)
+                    )
+                """),
+                material_records
+            )
+
+        if not valuation_df.empty:
+
+            valuation_records = []
+
+            for _, row in valuation_df.iterrows():
+
+                record = {
+                    k: (
+                        None
+                        if (
+                            not isinstance(v, (list, dict))
+                            and pd.isna(v)
+                        )
+                        else v
+                    )
+                    for k, v in row.to_dict().items()
+                }
+
+                valuation_records.append({
+
+                    "material_number": str(
+                        row["Material Number"]
+                    ),
+
+                    "plant_code": str(
+                        row["Plant Code"]
+                    ),
+
+                    "valuation_json": json.dumps(
+                        record,
+                        default=str
+                    )
+                })
+
+            conn.execute(
+                text("""
+                    INSERT INTO material_valuations (
+                        material_number,
+                        plant_code,
+                        valuation_json
+                    )
+                    VALUES (
+                        :material_number,
+                        :plant_code,
+                        CAST(:valuation_json AS JSONB)
+                    )
+                """),
+                valuation_records
+            )
+
+
+# ============================================================
+# 20. READ MATERIAL DATA FROM POSTGRESQL
+# ============================================================
+
+def read_postgresql():
+
+    if not DATABASE_URL:
+
+        raise ValueError(
+            "DATABASE_URL is not configured."
+        )
+
+    from sqlalchemy import text
+
+    engine = get_database_engine(
+        DATABASE_URL
+    )
+
+    query = text("""
+        SELECT
+            record_json
+        FROM material_overview
+        ORDER BY id
+    """)
+
+    with engine.connect() as conn:
+
+        rows = conn.execute(query).fetchall()
+
+    records = [
+        row[0]
+        for row in rows
+    ]
+
+    return pd.json_normalize(records)
+
+
+# ============================================================
+# 21. EXCEL EXPORT
 # ============================================================
 
 def export_excel(
-    floc_df,
-    price_df,
-    selected_price_df
+    material_df,
+    valuation_df,
+    error_df
 ):
 
     output = BytesIO()
+
+    sheets = {
+        "Material Overview": material_df,
+        "All Valuations": valuation_df,
+        "API Errors": error_df
+    }
 
     with pd.ExcelWriter(
         output,
         engine="openpyxl"
     ) as writer:
 
-        sheets = {
-            "Functional Locations": floc_df,
-            "All Material Prices": price_df,
-            "Selected Prices": selected_price_df
-        }
+        for sheet_name, df in sheets.items():
 
-        for sheet_name, dataframe in sheets.items():
-
-            dataframe.to_excel(
+            df.to_excel(
                 writer,
                 sheet_name=sheet_name,
                 index=False
             )
 
-            worksheet = writer.sheets[sheet_name]
+            worksheet = writer.sheets[
+                sheet_name
+            ]
 
             worksheet.freeze_panes = "A2"
-            worksheet.auto_filter.ref = worksheet.dimensions
+
+            worksheet.auto_filter.ref = (
+                worksheet.dimensions
+            )
 
             for column_cells in worksheet.columns:
 
-                column_letter = column_cells[0].column_letter
+                column_letter = (
+                    column_cells[0].column_letter
+                )
 
                 max_length = max(
                     len(str(cell.value or ""))
@@ -630,470 +1423,491 @@ def export_excel(
 
 
 # ============================================================
-# SESSION STATE
+# 22. SESSION STATE
 # ============================================================
 
 defaults = {
-    "floc_df": pd.DataFrame(),
-    "price_df": pd.DataFrame(),
-    "last_material": None,
-    "last_country": None,
-    "last_plant": None,
-    "last_refresh": None,
-    "floc_error": None,
-    "price_error": None
+
+    "availability_df": pd.DataFrame(),
+
+    "material_df": pd.DataFrame(),
+
+    "valuation_df": pd.DataFrame(),
+
+    "error_df": pd.DataFrame(),
+
+    "last_refresh": None
 }
 
 for key, value in defaults.items():
 
     if key not in st.session_state:
+
         st.session_state[key] = value
 
 
 # ============================================================
-# SIDEBAR
+# 23. SIDEBAR
 # ============================================================
 
 with st.sidebar:
 
-    st.header("API Connection")
-
-    st.info(
-        f"Authentication: {AUTH_METHOD.upper()}"
-    )
-
-    st.caption("Functional Location API")
-    st.code("/api/v1/material/floc-info")
-
-    st.caption("Material Price API")
-    st.code("/api/v1/material/material-price")
-
-    if st.session_state["last_refresh"]:
-
-        st.success("Last retrieval completed")
-
-        st.caption(
-            st.session_state["last_refresh"]
-        )
-
-    st.divider()
-
-    if st.button(
-        "Clear Retrieved Data",
-        use_container_width=True
-    ):
-
-        for key, value in defaults.items():
-            st.session_state[key] = value
-
-        st.rerun()
-
-
-# ============================================================
-# MATERIAL SEARCH
-# ============================================================
-
-col1, col2, col3 = st.columns([2, 1, 1])
-
-with col1:
-
-    material_number = st.text_input(
-        "Material Number",
-        value="1300035"
-    )
-
-with col2:
+    st.header("Configuration")
 
     country = st.selectbox(
         "Country",
         ["Angola"]
     )
 
-with col3:
-
-    plant_id = st.text_input(
-        "Plant ID",
-        value="AO60"
+    max_workers = st.slider(
+        "Parallel API Requests",
+        min_value=1,
+        max_value=5,
+        value=2
     )
 
+    st.caption(
+        "Use low concurrency to avoid "
+        "overloading the corporate API."
+    )
 
-retrieve = st.button(
-    "Retrieve Material Information",
-    type="primary"
-)
+    st.divider()
 
+    st.info(
+        f"Authentication: {AUTH_METHOD.upper()}"
+    )
 
-# ============================================================
-# RETRIEVE API DATA
-# ============================================================
+    st.caption("Availability API")
 
-if retrieve:
+    st.code(
+        "/api/v1/material/availability-on-stock"
+    )
 
-    material_number = material_number.strip()
-    plant_id = plant_id.strip().upper()
+    st.caption("Material Price API")
 
-    if not material_number or not plant_id:
+    st.code(
+        "/api/v1/material/material-price"
+    )
 
-        st.warning(
-            "Please enter Material Number and Plant ID."
+    st.divider()
+
+    if st.session_state["last_refresh"]:
+
+        st.success("Last synchronization")
+
+        st.caption(
+            st.session_state["last_refresh"]
         )
 
-    else:
+    if st.button(
+        "Clear Session Data",
+        use_container_width=True
+    ):
 
-        st.session_state["floc_df"] = pd.DataFrame()
-        st.session_state["price_df"] = pd.DataFrame()
-        st.session_state["floc_error"] = None
-        st.session_state["price_error"] = None
+        for key, value in defaults.items():
 
-        st.session_state["last_material"] = material_number
-        st.session_state["last_country"] = country
-        st.session_state["last_plant"] = plant_id
+            st.session_state[key] = value
 
-        # Functional Location
-        try:
-
-            with st.spinner(
-                "Retrieving Functional Locations..."
-            ):
-
-                floc_data = get_floc_data(
-                    material_number,
-                    country
-                )
-
-                st.session_state["floc_df"] = (
-                    normalize_floc(floc_data)
-                )
-
-        except Exception as error:
-
-            st.session_state["floc_error"] = str(error)
-
-        # Material Price
-        try:
-
-            with st.spinner(
-                "Retrieving Material Prices..."
-            ):
-
-                price_data = get_material_price(
-                    material_number,
-                    country,
-                    plant_id
-                )
-
-                price_df = normalize_price(price_data)
-
-                if not price_df.empty:
-
-                    price_df = select_material_price(
-                        price_df
-                    )
-
-                st.session_state["price_df"] = price_df
-
-        except Exception as error:
-
-            st.session_state["price_error"] = str(error)
-
-        st.session_state["last_refresh"] = (
-            datetime.now(timezone.utc)
-            .strftime("%Y-%m-%d %H:%M:%S UTC")
-        )
+        st.rerun()
 
 
 # ============================================================
-# DATA TABS
+# 24. APPLICATION TABS
 # ============================================================
 
-tab1, tab2, tab3 = st.tabs([
-    "Functional Locations",
+tab1, tab2, tab3, tab4 = st.tabs([
+
+    "Material Overview",
+
     "Material Prices",
-    "Combined Overview"
+
+    "PostgreSQL Database",
+
+    "API Errors"
+
 ])
 
 
 # ============================================================
-# TAB 1 - FUNCTIONAL LOCATIONS
+# TAB 1 - MATERIAL OVERVIEW
 # ============================================================
 
 with tab1:
 
-    st.subheader("Functional Location Information")
+    st.subheader(
+        "Material Availability and Price Overview"
+    )
 
-    if st.session_state["floc_error"]:
+    col1, col2 = st.columns(2)
 
-        st.error(st.session_state["floc_error"])
+    with col1:
 
-    floc_df = st.session_state["floc_df"].copy()
-
-    if not floc_df.empty:
-
-        col1, col2, col3 = st.columns(3)
-
-        with col1:
-
-            st.metric(
-                "Total Functional Locations",
-                len(floc_df)
-            )
-
-        with col2:
-
-            st.metric(
-                "Total Sites",
-                floc_df["Site"].nunique()
-            )
-
-        with col3:
-
-            vital_count = (
-                floc_df["FLOCCriticality"]
-                .str.lower()
-                .str.strip()
-                .eq("vital")
-                .sum()
-            )
-
-            st.metric(
-                "Vital Locations",
-                int(vital_count)
-            )
-
-        sites = sorted(
-            floc_df["Site"].dropna().unique()
+        retrieve = st.button(
+            "Retrieve All Materials and Prices",
+            type="primary",
+            use_container_width=True
         )
 
-        selected_sites = st.multiselect(
-            "Filter by Site",
-            sites,
-            default=sites
+    with col2:
+
+        load_availability = st.button(
+            "Retrieve Material List Only",
+            use_container_width=True
         )
 
-        filtered_floc = floc_df[
-            floc_df["Site"].isin(selected_sites)
-        ]
+    # ========================================================
+    # RETRIEVE MATERIAL LIST
+    # ========================================================
 
-        st.dataframe(
-            filtered_floc,
-            use_container_width=True,
-            hide_index=True
-        )
+    if retrieve or load_availability:
 
-        if not filtered_floc.empty:
+        try:
 
-            site_summary = (
-                filtered_floc.groupby("Site")
-                .size()
-                .reset_index(name="Total FLOC")
-            )
+            with st.spinner(
+                "Retrieving material availability..."
+            ):
 
-            st.bar_chart(
-                site_summary.set_index("Site")
-            )
+                raw_data = get_material_availability()
 
-    elif not st.session_state["floc_error"]:
+                availability_df = (
+                    normalize_availability(raw_data)
+                )
 
-        st.info(
-            "Retrieve a material to display Functional Locations."
-        )
+            if availability_df.empty:
 
-
-# ============================================================
-# TAB 2 - MATERIAL PRICES
-# ============================================================
-
-with tab2:
-
-    st.subheader("Material Price Information")
-
-    if st.session_state["price_error"]:
-
-        st.error(st.session_state["price_error"])
-
-    price_df = st.session_state["price_df"].copy()
-
-    if not price_df.empty:
-
-        selected_df = price_df[
-            price_df["Price Selection"] == "Selected"
-        ].copy()
-
-        col1, col2, col3 = st.columns(3)
-
-        with col1:
-
-            st.metric(
-                "Total Valuation Records",
-                len(price_df)
-            )
-
-        with col2:
-
-            st.metric(
-                "Selected Price Records",
-                len(selected_df)
-            )
-
-        with col3:
-
-            st.metric(
-                "Total Selected Stock Value USD",
-                f"{selected_df['Stock Value USD'].sum():,.2f}"
-            )
-
-        st.markdown("### Selected Material Price")
-
-        if not selected_df.empty:
-
-            st.dataframe(
-                selected_df,
-                use_container_width=True,
-                hide_index=True
-            )
-
-            if len(selected_df) == 1:
-
-                selected_price = selected_df[
-                    "Price USD"
-                ].iloc[0]
-
-                if pd.notna(selected_price):
-
-                    st.metric(
-                        "Selected Material Price USD",
-                        f"{selected_price:,.2f}"
-                    )
+                st.warning(
+                    "No material records were returned. "
+                    "Check the availability API payload."
+                )
 
             else:
 
-                st.warning(
-                    "Multiple valuation records have non-zero "
-                    "stock quantity or stock value. "
-                    "All qualifying records are retained."
+                st.session_state[
+                    "availability_df"
+                ] = availability_df
+
+                st.success(
+                    f"Retrieved {len(availability_df):,} "
+                    "material availability rows."
                 )
 
-        else:
+                # =================================================
+                # RETRIEVE PRICES
+                # =================================================
 
-            st.warning(
-                "No material price was selected. "
-                "Review stock quantities and values."
+                if retrieve:
+
+                    with st.spinner(
+                        "Retrieving material prices..."
+                    ):
+
+                        (
+                            price_results,
+                            valuation_df,
+                            error_df
+                        ) = retrieve_all_material_prices(
+                            availability_df,
+                            country,
+                            max_workers
+                        )
+
+                    material_df = merge_material_prices(
+                        availability_df,
+                        price_results
+                    )
+
+                    st.session_state[
+                        "material_df"
+                    ] = material_df
+
+                    st.session_state[
+                        "valuation_df"
+                    ] = valuation_df
+
+                    st.session_state[
+                        "error_df"
+                    ] = error_df
+
+                else:
+
+                    st.session_state[
+                        "material_df"
+                    ] = availability_df
+
+                    st.session_state[
+                        "valuation_df"
+                    ] = pd.DataFrame()
+
+                    st.session_state[
+                        "error_df"
+                    ] = pd.DataFrame()
+
+                st.session_state[
+                    "last_refresh"
+                ] = datetime.now(
+                    timezone.utc
+                ).strftime(
+                    "%Y-%m-%d %H:%M:%S UTC"
+                )
+
+        except Exception as error:
+
+            st.error(
+                f"Material retrieval failed: {error}"
             )
 
-        st.markdown("### All Material Valuations")
+    # ========================================================
+    # DISPLAY MATERIAL OVERVIEW
+    # ========================================================
 
-        st.dataframe(
-            price_df,
-            use_container_width=True,
-            hide_index=True
-        )
+    material_df = st.session_state[
+        "material_df"
+    ].copy()
 
-    elif not st.session_state["price_error"]:
+    if not material_df.empty:
 
-        st.info(
-            "Retrieve a material to display Material Prices."
-        )
+        st.divider()
 
-
-# ============================================================
-# TAB 3 - COMBINED OVERVIEW
-# ============================================================
-
-with tab3:
-
-    st.subheader("Material Combined Overview")
-
-    floc_df = st.session_state["floc_df"].copy()
-    price_df = st.session_state["price_df"].copy()
-
-    if (
-        not floc_df.empty
-        or not price_df.empty
-    ):
-
-        st.markdown(
-            f"**Material Number:** "
-            f"{st.session_state['last_material']}"
-        )
-
-        st.markdown(
-            f"**Country:** "
-            f"{st.session_state['last_country']}"
-        )
-
-        st.markdown(
-            f"**Plant:** "
-            f"{st.session_state['last_plant']}"
-        )
-
-        selected_df = pd.DataFrame()
-
-        if not price_df.empty:
-
-            selected_df = price_df[
-                price_df["Price Selection"] == "Selected"
-            ].copy()
+        # ====================================================
+        # FILTERS
+        # ====================================================
 
         col1, col2, col3 = st.columns(3)
 
         with col1:
 
-            st.metric(
-                "Functional Locations",
-                len(floc_df)
+            material_search = st.text_input(
+                "Search Material Number"
             )
 
         with col2:
 
-            st.metric(
-                "Selected Valuations",
-                len(selected_df)
+            plant_options = sorted(
+                material_df[
+                    "Plant Code"
+                ].dropna().unique()
+            )
+
+            selected_plants = st.multiselect(
+                "Plant Code",
+                plant_options,
+                default=plant_options
             )
 
         with col3:
 
+            if "Price Selection Status" in material_df.columns:
+
+                status_options = sorted(
+                    material_df[
+                        "Price Selection Status"
+                    ].dropna().unique()
+                )
+
+                selected_status = st.multiselect(
+                    "Price Selection Status",
+                    status_options,
+                    default=status_options
+                )
+
+            else:
+
+                selected_status = []
+
+        filtered_df = material_df.copy()
+
+        if material_search:
+
+            filtered_df = filtered_df[
+                filtered_df[
+                    "Material Number"
+                ].astype(str).str.contains(
+                    material_search,
+                    case=False,
+                    regex=False
+                )
+            ]
+
+        filtered_df = filtered_df[
+            filtered_df[
+                "Plant Code"
+            ].isin(selected_plants)
+        ]
+
+        if (
+            selected_status
+            and "Price Selection Status" in filtered_df.columns
+        ):
+
+            filtered_df = filtered_df[
+                filtered_df[
+                    "Price Selection Status"
+                ].isin(selected_status)
+            ]
+
+        # ====================================================
+        # KPI CARDS
+        # ====================================================
+
+        kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+
+        with kpi1:
+
             st.metric(
-                "Selected Stock Value USD",
-                f"{selected_df['Stock Value USD'].sum():,.2f}"
-                if not selected_df.empty
-                else "0.00"
+                "Material Rows",
+                f"{len(filtered_df):,}"
             )
 
-        st.markdown("### Selected Material Prices")
+        with kpi2:
 
-        if not selected_df.empty:
-
-            st.dataframe(
-                selected_df,
-                use_container_width=True,
-                hide_index=True
+            st.metric(
+                "Unique Materials",
+                f"{filtered_df['Material Number'].nunique():,}"
             )
 
-        st.markdown("### Functional Locations")
+        with kpi3:
 
-        if not floc_df.empty:
+            if "Material Price USD" in filtered_df.columns:
 
-            st.dataframe(
-                floc_df,
-                use_container_width=True,
-                hide_index=True
+                priced_count = (
+                    filtered_df[
+                        "Material Price USD"
+                    ].notna().sum()
+                )
+
+            else:
+
+                priced_count = 0
+
+            st.metric(
+                "Rows With Price",
+                f"{priced_count:,}"
             )
 
-        st.divider()
+        with kpi4:
+
+            if "Stock Value USD" in filtered_df.columns:
+
+                # Sum distinct Material + Plant combinations
+                # to avoid multiplying stock value by storage bins.
+
+                stock_summary = (
+                    filtered_df
+                    .drop_duplicates(
+                        subset=[
+                            "Material Number",
+                            "Plant Code"
+                        ]
+                    )
+                )
+
+                total_stock_value = (
+                    stock_summary[
+                        "Stock Value USD"
+                    ].sum()
+                )
+
+            else:
+
+                total_stock_value = 0
+
+            st.metric(
+                "Stock Value USD",
+                f"{total_stock_value:,.2f}"
+            )
+
+        # ====================================================
+        # MATERIAL TABLE
+        # ====================================================
+
+        preferred_columns = [
+
+            "Material Number",
+
+            "Material Description",
+
+            "Manufacturer Name",
+
+            "Manufacturer P/N",
+
+            "Material Group",
+
+            "Material Discipline",
+
+            "Unit",
+
+            "Material Regime",
+
+            "Criticality",
+
+            "Plant Code",
+
+            "Plant",
+
+            "Critical Part",
+
+            "Storage Bin",
+
+            "FASD",
+
+            "Availability Status",
+
+            "Blocking Status",
+
+            "Material Price USD",
+
+            "Valuation Type",
+
+            "Stock Quantity",
+
+            "Stock Value USD",
+
+            "Price Controller",
+
+            "Company Code",
+
+            "Price Selection Status",
+
+            "Selected Valuation Count"
+        ]
+
+        ordered_columns = [
+            column
+            for column in preferred_columns
+            if column in filtered_df.columns
+        ]
+
+        remaining_columns = [
+            column
+            for column in filtered_df.columns
+            if column not in ordered_columns
+        ]
+
+        filtered_df = filtered_df[
+            ordered_columns + remaining_columns
+        ]
+
+        st.dataframe(
+            filtered_df,
+            use_container_width=True,
+            hide_index=True,
+            height=650
+        )
+
+        # ====================================================
+        # EXPORT
+        # ====================================================
 
         excel_data = export_excel(
-            floc_df,
-            price_df,
-            selected_df
+            filtered_df,
+            st.session_state["valuation_df"],
+            st.session_state["error_df"]
         )
 
         st.download_button(
-            label="Download Complete Material Information",
+            "Download Material Overview With Prices",
             data=excel_data,
-            file_name=(
-                f"Material_"
-                f"{st.session_state['last_material']}_Overview.xlsx"
-            ),
+            file_name="Material_Stock_Price_Overview.xlsx",
             mime=(
                 "application/vnd.openxmlformats-officedocument."
                 "spreadsheetml.sheet"
@@ -1104,6 +1918,226 @@ with tab3:
     else:
 
         st.info(
-            "Retrieve material information to display "
-            "the combined overview."
+            "Click 'Retrieve All Materials and Prices' "
+            "to load the material database."
+        )
+
+
+# ============================================================
+# TAB 2 - MATERIAL PRICES
+# ============================================================
+
+with tab2:
+
+    st.subheader(
+        "Material Price Valuation Details"
+    )
+
+    valuation_df = st.session_state[
+        "valuation_df"
+    ].copy()
+
+    if not valuation_df.empty:
+
+        material_options = sorted(
+            valuation_df[
+                "Material Number"
+            ].dropna().unique()
+        )
+
+        selected_material = st.selectbox(
+            "Select Material Number",
+            material_options
+        )
+
+        selected_df = valuation_df[
+            valuation_df[
+                "Material Number"
+            ] == selected_material
+        ].copy()
+
+        if "Stock Quantity" in selected_df.columns:
+
+            selected_df["Has Stock"] = (
+                selected_df[
+                    "Stock Quantity"
+                ].fillna(0).ne(0)
+                |
+                selected_df[
+                    "Stock Value USD"
+                ].fillna(0).ne(0)
+            )
+
+        st.dataframe(
+            selected_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        if "Has Stock" in selected_df.columns:
+
+            active_valuations = selected_df[
+                selected_df["Has Stock"]
+            ]
+
+            st.metric(
+                "Valuations With Stock",
+                len(active_valuations)
+            )
+
+    else:
+
+        st.info(
+            "No valuation records loaded."
+        )
+
+
+# ============================================================
+# TAB 3 - POSTGRESQL DATABASE
+# ============================================================
+
+with tab3:
+
+    st.subheader(
+        "PostgreSQL Material Database"
+    )
+
+    if not DATABASE_URL:
+
+        st.warning(
+            "DATABASE_URL is not configured "
+            "in Streamlit Secrets."
+        )
+
+    else:
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+
+            save_sql = st.button(
+                "Save Current Data to PostgreSQL",
+                use_container_width=True
+            )
+
+        with col2:
+
+            read_sql = st.button(
+                "Read Material Data From PostgreSQL",
+                use_container_width=True
+            )
+
+        if save_sql:
+
+            material_df = st.session_state[
+                "material_df"
+            ]
+
+            valuation_df = st.session_state[
+                "valuation_df"
+            ]
+
+            if material_df.empty:
+
+                st.warning(
+                    "Retrieve material information first."
+                )
+
+            else:
+
+                try:
+
+                    with st.spinner(
+                        "Saving material data..."
+                    ):
+
+                        save_to_postgresql(
+                            material_df,
+                            valuation_df
+                        )
+
+                    st.success(
+                        "Material data saved successfully "
+                        "to PostgreSQL."
+                    )
+
+                except Exception as error:
+
+                    st.error(str(error))
+
+        if read_sql:
+
+            try:
+
+                with st.spinner(
+                    "Reading PostgreSQL database..."
+                ):
+
+                    sql_df = read_postgresql()
+
+                st.session_state[
+                    "sql_material_df"
+                ] = sql_df
+
+            except Exception as error:
+
+                st.error(str(error))
+
+        if "sql_material_df" in st.session_state:
+
+            sql_df = st.session_state[
+                "sql_material_df"
+            ]
+
+            st.metric(
+                "SQL Material Rows",
+                len(sql_df)
+            )
+
+            st.dataframe(
+                sql_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+
+# ============================================================
+# TAB 4 - API ERRORS
+# ============================================================
+
+with tab4:
+
+    st.subheader(
+        "Material Price API Errors"
+    )
+
+    error_df = st.session_state[
+        "error_df"
+    ]
+
+    if not error_df.empty:
+
+        st.warning(
+            f"{len(error_df)} material/plant requests failed."
+        )
+
+        st.dataframe(
+            error_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.download_button(
+            "Download API Errors",
+            data=error_df.to_csv(
+                index=False
+            ).encode("utf-8"),
+            file_name="Material_Price_API_Errors.csv",
+            mime="text/csv"
+        )
+
+    else:
+
+        st.success(
+            "No API errors recorded in the current session."
         )
