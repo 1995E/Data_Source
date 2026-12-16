@@ -11,11 +11,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
-from sqlalchemy import (
-    create_engine,
-    text,
-    inspect
-)
+from sqlalchemy import create_engine, text, inspect
 
 
 # ==========================================================
@@ -33,35 +29,22 @@ st.set_page_config(
 # 2. DATABASE CONFIGURATION
 # ==========================================================
 
-# Configure in Streamlit Cloud Secrets:
-#
-# DATABASE_URL = "postgresql+psycopg2://..."
-#
-# SCEF_MATERIAL_BEARER_TOKEN = "your_material_token"
-# SCEF_MRP_BEARER_TOKEN = "your_mrp_token"
-#
-# Both Streamlit applications must use the same
-# PostgreSQL DATABASE_URL.
-
 DATABASE_URL = st.secrets["DATABASE_URL"]
 
 PAGE_SIZE = 1000
-DB_BATCH_SIZE = 2000
+DB_BATCH_SIZE = 1000
 CSV_BATCH_SIZE = 5000
 
 
 @st.cache_resource
 def get_engine():
-
     return create_engine(
         DATABASE_URL,
         pool_pre_ping=True,
         pool_recycle=1800,
         pool_size=3,
         max_overflow=2,
-        connect_args={
-            "connect_timeout": 30
-        }
+        connect_args={"connect_timeout": 30}
     )
 
 
@@ -76,25 +59,35 @@ ORIGIN_URL = (
     "https://azrpscefappgwst.scef.iasp.tgscloud.net"
 )
 
+API_BASE_URL = (
+    "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+)
+
 COUNTRY = "Angola"
 
 CONFIG = {
 
-    "Material Overview": {
-
-        "title": "SCEF Material Overview",
-
+    "Tracking WO": {
+        "title": "SCEF Tracking Work Orders",
         "endpoint": (
-            "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+            API_BASE_URL +
+            "/api/v1/wo/tracking-for-wo"
+        ),
+        "table": "tracking_wo",
+        "button": "Refresh Tracking WO",
+        "token_secret": "SCEF_TRACKING_WO_BEARER_TOKEN",
+        "default_filter": None
+    },
+
+    "Material Overview": {
+        "title": "SCEF Material Overview",
+        "endpoint": (
+            API_BASE_URL +
             "/api/v1/material/availability-on-stock"
         ),
-
         "table": "material_overview",
-
         "button": "Refresh Materials",
-
         "token_secret": "SCEF_MATERIAL_BEARER_TOKEN",
-
         "default_filter": {
             "name": "Availability status",
             "selected": [
@@ -107,20 +100,14 @@ CONFIG = {
     },
 
     "MRP Review": {
-
         "title": "SCEF Planned Orders",
-
         "endpoint": (
-            "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+            API_BASE_URL +
             "/api/v1/mrp/list"
         ),
-
         "table": "planned_orders",
-
         "button": "Refresh Planned Orders",
-
         "token_secret": "SCEF_MRP_BEARER_TOKEN",
-
         "default_filter": {
             "name": "Planned Order Status",
             "selected": ["Opened"],
@@ -136,33 +123,14 @@ CONFIG = {
 
 def get_api_token(config):
 
-    """
-    Retrieve the appropriate Bearer Token
-    from Streamlit Secrets.
-
-    Each API has its own token.
-
-    Material Overview:
-        SCEF_MATERIAL_BEARER_TOKEN
-
-    MRP Review:
-        SCEF_MRP_BEARER_TOKEN
-    """
-
     secret_name = config["token_secret"]
 
-    token = st.secrets.get(
-        secret_name,
-        ""
-    )
+    token = st.secrets.get(secret_name, "")
 
     if not token:
         return ""
 
     token = str(token).strip()
-
-    # Support tokens stored with or without
-    # the "Bearer " prefix.
 
     if token.lower().startswith("bearer "):
         token = token[7:].strip()
@@ -175,6 +143,7 @@ def get_api_token(config):
 # ==========================================================
 
 ALLOWED_TABLES = {
+    "tracking_wo",
     "material_overview",
     "planned_orders"
 }
@@ -183,7 +152,6 @@ ALLOWED_TABLES = {
 def validate_table_name(table_name):
 
     if table_name not in ALLOWED_TABLES:
-
         raise ValueError(
             f"Invalid database table: {table_name}"
         )
@@ -200,9 +168,7 @@ def table_exists(table_name):
 
     validate_table_name(table_name)
 
-    return inspect(engine).has_table(
-        table_name
-    )
+    return inspect(engine).has_table(table_name)
 
 
 def get_table_columns(table_name):
@@ -212,34 +178,21 @@ def get_table_columns(table_name):
     if not table_exists(table_name):
         return []
 
-    inspector = inspect(engine)
+    columns = inspect(engine).get_columns(table_name)
 
-    columns = inspector.get_columns(
-        table_name
-    )
-
-    return [
-        col["name"]
-        for col in columns
-    ]
+    return [col["name"] for col in columns]
 
 
 def get_database_size():
 
     query = text("""
-        SELECT
-            pg_database_size(current_database())
+        SELECT pg_database_size(current_database())
     """)
 
     with engine.connect() as conn:
+        size_bytes = conn.execute(query).scalar()
 
-        size_bytes = conn.execute(
-            query
-        ).scalar()
-
-    return float(
-        size_bytes or 0
-    ) / (1024 * 1024)
+    return float(size_bytes or 0) / (1024 * 1024)
 
 
 # ==========================================================
@@ -286,14 +239,10 @@ def get_last_refresh(table_name):
 
     with engine.connect() as conn:
 
-        result = conn.execute(
+        return conn.execute(
             query,
-            {
-                "table_name": table_name
-            }
+            {"table_name": table_name}
         ).fetchone()
-
-    return result
 
 
 # ==========================================================
@@ -308,9 +257,7 @@ def build_sql_filter(
 
     validate_table_name(table_name)
 
-    columns = get_table_columns(
-        table_name
-    )
+    columns = get_table_columns(table_name)
 
     conditions = []
     params = {}
@@ -321,8 +268,6 @@ def build_sql_filter(
 
     if search_term and search_term.strip():
 
-        search_conditions = []
-
         escaped_search = (
             search_term.strip()
             .replace("\\", "\\\\")
@@ -330,7 +275,12 @@ def build_sql_filter(
             .replace("_", "\\_")
         )
 
+        search_conditions = []
+
         for col in columns:
+
+            if col == "_scef_row_id":
+                continue
 
             quoted_col = quote_identifier(col)
 
@@ -345,9 +295,7 @@ def build_sql_filter(
                 "(" + " OR ".join(search_conditions) + ")"
             )
 
-            params["search"] = (
-                f"%{escaped_search}%"
-            )
+            params["search"] = f"%{escaped_search}%"
 
     # ------------------------------------------------------
     # RECOMMENDATION FILTER
@@ -356,16 +304,13 @@ def build_sql_filter(
     if recommendation != "All":
 
         rec_cols = [
-            col
-            for col in columns
+            col for col in columns
             if "recommend" in col.lower()
         ]
 
         if rec_cols:
 
-            rec_col = quote_identifier(
-                rec_cols[0]
-            )
+            rec_col = quote_identifier(rec_cols[0])
 
             conditions.append(
                 f"CAST({rec_col} AS TEXT) = :recommendation"
@@ -373,17 +318,10 @@ def build_sql_filter(
 
             params["recommendation"] = recommendation
 
-    # ------------------------------------------------------
-    # BUILD WHERE CLAUSE
-    # ------------------------------------------------------
-
     where_clause = ""
 
     if conditions:
-
-        where_clause = (
-            " WHERE " + " AND ".join(conditions)
-        )
+        where_clause = " WHERE " + " AND ".join(conditions)
 
     return where_clause, params
 
@@ -416,11 +354,7 @@ def count_database_records(
     """)
 
     with engine.connect() as conn:
-
-        result = conn.execute(
-            query,
-            params
-        ).scalar()
+        result = conn.execute(query, params).scalar()
 
     return int(result or 0)
 
@@ -442,19 +376,10 @@ def load_database_page(
     if not table_exists(table_name):
         return pd.DataFrame()
 
-    page_number = max(
-        1,
-        int(page_number)
-    )
+    page_number = max(1, int(page_number))
+    page_size = max(1, min(int(page_size), 5000))
 
-    page_size = max(
-        1,
-        min(int(page_size), 5000)
-    )
-
-    offset = (
-        page_number - 1
-    ) * page_size
+    offset = (page_number - 1) * page_size
 
     where_clause, params = build_sql_filter(
         table_name,
@@ -496,22 +421,17 @@ def get_recommendation_options(table_name):
     if not table_exists(table_name):
         return ["All"]
 
-    columns = get_table_columns(
-        table_name
-    )
+    columns = get_table_columns(table_name)
 
     rec_cols = [
-        col
-        for col in columns
+        col for col in columns
         if "recommend" in col.lower()
     ]
 
     if not rec_cols:
         return ["All"]
 
-    rec_col = quote_identifier(
-        rec_cols[0]
-    )
+    rec_col = quote_identifier(rec_cols[0])
 
     query = text(f"""
         SELECT DISTINCT
@@ -522,10 +442,7 @@ def get_recommendation_options(table_name):
     """)
 
     with engine.connect() as conn:
-
-        rows = conn.execute(
-            query
-        ).fetchall()
+        rows = conn.execute(query).fetchall()
 
     options = [
         row[0]
@@ -545,26 +462,14 @@ def build_headers(token, origin):
     origin = origin.strip().rstrip("/")
 
     return {
-
-        "Authorization": (
-            f"Bearer {token.strip()}"
-        ),
-
-        "Accept": (
-            "application/json, text/plain, */*"
-        ),
-
+        "Authorization": f"Bearer {token.strip()}",
+        "Accept": "application/json, text/plain, */*",
         "Content-Type": "application/json",
-
         "Origin": origin,
-
         "Referer": f"{origin}/",
-
         "User-Agent": (
-            "Mozilla/5.0 "
-            "(Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 "
-            "(KHTML, like Gecko) "
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/131.0.0.0 Safari/537.36"
         )
     }
@@ -584,7 +489,10 @@ def extract_api_items(data):
         for key in [
             "items",
             "data",
-            "results"
+            "results",
+            "records",
+            "content",
+            "rows"
         ]:
 
             value = data.get(key)
@@ -597,18 +505,20 @@ def extract_api_items(data):
                 for nested_key in [
                     "items",
                     "results",
-                    "records"
+                    "records",
+                    "content",
+                    "rows",
+                    "data"
                 ]:
 
-                    nested = value.get(
-                        nested_key
-                    )
+                    nested = value.get(nested_key)
 
                     if isinstance(nested, list):
                         return nested
 
     raise ValueError(
-        "Unexpected API response format."
+        "Unexpected API response format. "
+        "Inspect the Tracking WO response structure."
     )
 
 
@@ -631,17 +541,12 @@ def normalize_api_batch(items):
             else value
         )
 
-    # Store values as text to avoid type conflicts
-    # between API pages.
-    #
-    # Preserve leading zeros in material numbers.
-
     for col in df.columns:
 
         df[col] = df[col].map(
             lambda value: (
                 None
-                if value is None
+                if value is None or pd.isna(value)
                 else str(value)
             )
         )
@@ -689,28 +594,17 @@ def fetch_and_save_to_postgresql(
 
             while True:
 
-                if (
-                    page_limit > 0
-                    and pages >= page_limit
-                ):
+                if page_limit > 0 and pages >= page_limit:
                     break
 
                 payload = {
-
                     "apiName": None,
-
                     "count": int(page_size),
-
                     "country": country,
-
                     "currentFilters": filters,
-
                     "offset": offset,
-
                     "sortColumn": None,
-
                     "sortDirection": None,
-
                     "viewName": None
                 }
 
@@ -725,12 +619,9 @@ def fetch_and_save_to_postgresql(
 
                 data = response.json()
 
-                items = extract_api_items(
-                    data
-                )
+                items = extract_api_items(data)
 
                 if not items:
-
                     extraction_complete = True
                     break
 
@@ -738,14 +629,11 @@ def fetch_and_save_to_postgresql(
                     isinstance(item, dict)
                     for item in items
                 ):
-
                     raise ValueError(
                         "API returned invalid records."
                     )
 
-                batch_df = normalize_api_batch(
-                    items
-                )
+                batch_df = normalize_api_batch(items)
 
                 # ------------------------------------------
                 # CREATE STAGING TABLE
@@ -753,21 +641,16 @@ def fetch_and_save_to_postgresql(
 
                 if not staging_created:
 
-                    all_columns = list(
-                        batch_df.columns
-                    )
+                    all_columns = list(batch_df.columns)
 
                     if not all_columns:
-
                         raise ValueError(
                             "API returned records without columns."
                         )
 
                     if "_scef_row_id" in all_columns:
-
                         raise ValueError(
-                            "Reserved column name conflict: "
-                            "_scef_row_id"
+                            "Reserved column name conflict."
                         )
 
                     column_definitions = ", ".join(
@@ -791,12 +674,11 @@ def fetch_and_save_to_postgresql(
                     staging_created = True
 
                 # ------------------------------------------
-                # SUPPORT NEW COLUMNS IN LATER PAGES
+                # SUPPORT NEW COLUMNS
                 # ------------------------------------------
 
                 new_columns = [
-                    col
-                    for col in batch_df.columns
+                    col for col in batch_df.columns
                     if col not in all_columns
                 ]
 
@@ -813,12 +695,10 @@ def fetch_and_save_to_postgresql(
                                 {quote_identifier(col)} TEXT
                             """))
 
-                    all_columns.extend(
-                        new_columns
-                    )
+                    all_columns.extend(new_columns)
 
                 # ------------------------------------------
-                # WRITE BATCH TO POSTGRESQL
+                # SAVE DATA TO POSTGRESQL
                 # ------------------------------------------
 
                 batch_df = batch_df.reindex(
@@ -836,9 +716,7 @@ def fetch_and_save_to_postgresql(
                         method="multi"
                     )
 
-                batch_count = len(
-                    batch_df
-                )
+                batch_count = len(batch_df)
 
                 total_records += batch_count
                 pages += 1
@@ -863,12 +741,9 @@ def fetch_and_save_to_postgresql(
                         0.99
                     )
 
-                progress.progress(
-                    progress_value
-                )
+                progress.progress(progress_value)
 
                 if len(items) < page_size:
-
                     extraction_complete = True
                     break
 
@@ -907,17 +782,13 @@ def fetch_and_save_to_postgresql(
 
         with engine.begin() as conn:
 
-            # Serialize refreshes for the same dataset.
-
             conn.execute(
                 text("""
                     SELECT pg_advisory_xact_lock(
                         hashtext(:table_name)
                     )
                 """),
-                {
-                    "table_name": table_name
-                }
+                {"table_name": table_name}
             )
 
             conn.execute(text(f"""
@@ -950,17 +821,10 @@ def fetch_and_save_to_postgresql(
                     )
                 """),
                 {
-
                     "table_name": table_name,
-
-                    "refresh_time": datetime.now(
-                        timezone.utc
-                    ),
-
+                    "refresh_time": datetime.now(timezone.utc),
                     "total_records": total_records,
-
                     "pages_fetched": pages,
-
                     "extraction_complete": True
                 }
             )
@@ -975,9 +839,6 @@ def fetch_and_save_to_postgresql(
         return total_records
 
     except Exception:
-
-        # Remove temporary staging table
-        # after extraction failure.
 
         if staging_created:
 
@@ -1035,31 +896,20 @@ def export_database_to_csv(
 
             result = conn.execution_options(
                 stream_results=True
-            ).execute(
-                query,
-                params
-            )
+            ).execute(query, params)
 
-            writer = csv.writer(
-                temp_file
-            )
+            writer = csv.writer(temp_file)
 
-            writer.writerow(
-                result.keys()
-            )
+            writer.writerow(result.keys())
 
             while True:
 
-                rows = result.fetchmany(
-                    CSV_BATCH_SIZE
-                )
+                rows = result.fetchmany(CSV_BATCH_SIZE)
 
                 if not rows:
                     break
 
-                writer.writerows(
-                    rows
-                )
+                writer.writerows(rows)
 
         temp_file.close()
 
@@ -1082,20 +932,19 @@ def export_database_to_csv(
 active_tab = st.segmented_control(
     "Navigation Tabs",
     [
+        "Tracking WO",
         "Material Overview",
         "MRP Review"
     ],
-    default="Material Overview"
+    default="Tracking WO"
 )
 
 if active_tab is None:
-    active_tab = "Material Overview"
+    active_tab = "Tracking WO"
 
 cfg = CONFIG[active_tab]
 
-st.title(
-    cfg["title"]
-)
+st.title(cfg["title"])
 
 
 # ==========================================================
@@ -1103,15 +952,9 @@ st.title(
 # ==========================================================
 
 api_url = cfg["endpoint"]
-
 origin_url = ORIGIN_URL
-
 country = COUNTRY
-
 table_name = cfg["table"]
-
-# Automatically retrieve the correct token
-# for the selected navigation tab.
 
 auth_token = get_api_token(cfg)
 
@@ -1124,28 +967,20 @@ with st.sidebar:
 
     st.header("Refresh Data")
 
-    # ------------------------------------------------------
-    # AUTOMATIC TOKEN STATUS
-    # ------------------------------------------------------
-
     st.subheader("API Authentication")
 
     if auth_token:
 
-        st.success(
-            "Bearer Token Configured"
-        )
+        st.success("Bearer Token Configured")
 
         st.caption(
-            "Authentication token loaded "
-            "automatically from Streamlit Secrets."
+            "Authentication token loaded automatically "
+            "from Streamlit Secrets."
         )
 
     else:
 
-        st.error(
-            "Bearer Token Not Configured"
-        )
+        st.error("Bearer Token Not Configured")
 
         st.caption(
             f"Add {cfg['token_secret']} "
@@ -1155,12 +990,13 @@ with st.sidebar:
     st.divider()
 
     # ------------------------------------------------------
-    # API EXTRACTION PARAMETERS
+    # EXTRACTION PARAMETERS
     # ------------------------------------------------------
 
     apply_filter = st.checkbox(
         "Apply Default Filter",
         value=False,
+        disabled=cfg["default_filter"] is None,
         key=f"filter_{active_tab}"
     )
 
@@ -1191,10 +1027,6 @@ with st.sidebar:
         key=f"delay_{active_tab}"
     )
 
-    # ------------------------------------------------------
-    # REFRESH BUTTON
-    # ------------------------------------------------------
-
     refresh_data = st.button(
         cfg["button"],
         type="primary",
@@ -1205,10 +1037,6 @@ with st.sidebar:
 
     st.divider()
 
-    # ------------------------------------------------------
-    # DATABASE INFORMATION
-    # ------------------------------------------------------
-
     st.subheader("Database Information")
 
     st.metric(
@@ -1216,14 +1044,11 @@ with st.sidebar:
         f"{get_database_size():.2f} MB"
     )
 
-    st.caption(
-        "Database: Shared PostgreSQL"
-    )
+    st.caption("Database: Shared PostgreSQL")
 
     st.caption(
-        "Material Overview and MRP Review "
-        "are accessible by other authorized "
-        "Streamlit applications."
+        "Tracking WO, Material Overview and MRP Review "
+        "are stored in the shared PostgreSQL database."
     )
 
     st.caption(
@@ -1250,11 +1075,8 @@ if refresh_data:
 
         filters = []
 
-        if apply_filter:
-
-            filters = [
-                cfg["default_filter"]
-            ]
+        if apply_filter and cfg["default_filter"]:
+            filters = [cfg["default_filter"]]
 
         headers = build_headers(
             token=auth_token,
@@ -1329,18 +1151,14 @@ if refresh_data:
 
 if table_exists(table_name):
 
-    total_records = count_database_records(
-        table_name
-    )
+    total_records = count_database_records(table_name)
 
     st.success(
         f"{total_records:,} records available "
         "in the shared PostgreSQL database."
     )
 
-    last_refresh = get_last_refresh(
-        table_name
-    )
+    last_refresh = get_last_refresh(table_name)
 
     if last_refresh:
 
@@ -1353,20 +1171,16 @@ if table_exists(table_name):
     # 22. SEARCH AND FILTER
     # ======================================================
 
-    st.subheader(
-        "Search Database"
-    )
+    st.subheader("Search Database")
 
-    col_search, col_filter = st.columns(
-        [3, 1]
-    )
+    col_search, col_filter = st.columns([3, 1])
 
     with col_search:
 
         search_term = st.text_input(
             "Search All Columns",
             placeholder=(
-                "Material number, description, "
+                "WO number, material number, description, "
                 "plant, planned order..."
             ),
             key=f"search_{active_tab}"
@@ -1378,9 +1192,7 @@ if table_exists(table_name):
 
         if active_tab == "MRP Review":
 
-            options = get_recommendation_options(
-                table_name
-            )
+            options = get_recommendation_options(table_name)
 
             recommendation = st.selectbox(
                 "Recommendation",
@@ -1398,9 +1210,7 @@ if table_exists(table_name):
         recommendation
     )
 
-    columns = get_table_columns(
-        table_name
-    )
+    columns = get_table_columns(table_name)
 
     # ======================================================
     # 24. KPI METRICS
@@ -1409,27 +1219,16 @@ if table_exists(table_name):
     col1, col2, col3 = st.columns(3)
 
     with col1:
-
-        st.metric(
-            "Total Records",
-            f"{total_records:,}"
-        )
+        st.metric("Total Records", f"{total_records:,}")
 
     with col2:
-
-        st.metric(
-            "Filtered Records",
-            f"{filtered_count:,}"
-        )
+        st.metric("Filtered Records", f"{filtered_count:,}")
 
     with col3:
-
         st.metric(
             "Total Columns",
             len(columns) - (
-                1
-                if "_scef_row_id" in columns
-                else 0
+                1 if "_scef_row_id" in columns else 0
             )
         )
 
@@ -1439,50 +1238,31 @@ if table_exists(table_name):
     # 25. SQL PAGINATION
     # ======================================================
 
-    st.subheader(
-        "Database Records"
-    )
+    st.subheader("Database Records")
 
     total_pages = max(
         1,
-        math.ceil(
-            filtered_count / PAGE_SIZE
-        )
+        math.ceil(filtered_count / PAGE_SIZE)
     )
 
-    page_key = (
-        f"page_{active_tab}"
-    )
-
-    filter_key = (
-        f"last_filter_{active_tab}"
-    )
+    page_key = f"page_{active_tab}"
+    filter_key = f"last_filter_{active_tab}"
 
     current_filter = (
         search_term,
         recommendation
     )
 
-    if (
-        st.session_state.get(filter_key)
-        != current_filter
-    ):
+    if st.session_state.get(filter_key) != current_filter:
 
-        st.session_state[filter_key] = (
-            current_filter
-        )
-
+        st.session_state[filter_key] = current_filter
         st.session_state[page_key] = 1
 
     if page_key not in st.session_state:
-
         st.session_state[page_key] = 1
 
     if st.session_state[page_key] > total_pages:
-
-        st.session_state[page_key] = (
-            total_pages
-        )
+        st.session_state[page_key] = total_pages
 
     page_number = st.number_input(
         "Page Number",
@@ -1523,18 +1303,14 @@ if table_exists(table_name):
 
     st.divider()
 
-    st.subheader(
-        "Export Database Records"
-    )
+    st.subheader("Export Database Records")
 
     st.caption(
         "CSV export processes the database in batches "
         "without loading all records into a DataFrame."
     )
 
-    export_key = (
-        f"export_path_{active_tab}"
-    )
+    export_key = f"export_path_{active_tab}"
 
     if st.button(
         "Prepare Filtered CSV",
@@ -1543,9 +1319,7 @@ if table_exists(table_name):
 
         try:
 
-            with st.spinner(
-                "Preparing CSV export..."
-            ):
+            with st.spinner("Preparing CSV export..."):
 
                 csv_path = export_database_to_csv(
                     table_name=table_name,
@@ -1553,21 +1327,16 @@ if table_exists(table_name):
                     recommendation=recommendation
                 )
 
-                old_path = st.session_state.get(
-                    export_key
-                )
+                old_path = st.session_state.get(export_key)
 
                 if (
                     old_path
                     and old_path != csv_path
                     and os.path.exists(old_path)
                 ):
-
                     os.remove(old_path)
 
-                st.session_state[export_key] = (
-                    csv_path
-                )
+                st.session_state[export_key] = csv_path
 
                 st.session_state[
                     f"export_filter_{active_tab}"
@@ -1576,19 +1345,12 @@ if table_exists(table_name):
                     recommendation
                 )
 
-            st.success(
-                "CSV export prepared successfully."
-            )
+            st.success("CSV export prepared successfully.")
 
         except Exception as e:
+            st.error(f"CSV export failed: {e}")
 
-            st.error(
-                f"CSV export failed: {e}"
-            )
-
-    csv_path = st.session_state.get(
-        export_key
-    )
+    csv_path = st.session_state.get(export_key)
 
     export_filter = st.session_state.get(
         f"export_filter_{active_tab}"
@@ -1603,9 +1365,7 @@ if table_exists(table_name):
         )
     ):
 
-        csv_size = os.path.getsize(
-            csv_path
-        )
+        csv_size = os.path.getsize(csv_path)
 
         st.caption(
             f"Prepared CSV size: "
@@ -1614,10 +1374,7 @@ if table_exists(table_name):
 
         if csv_size <= 20 * 1024 * 1024:
 
-            with open(
-                csv_path,
-                "rb"
-            ) as csv_file:
+            with open(csv_path, "rb") as csv_file:
 
                 st.download_button(
                     "📥 Download Filtered CSV",
@@ -1638,9 +1395,7 @@ if table_exists(table_name):
 
 else:
 
-    st.warning(
-        "No saved database records found."
-    )
+    st.warning("No saved database records found.")
 
     st.info(
         "Configure the appropriate Bearer Token "
