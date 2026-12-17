@@ -18,6 +18,7 @@ import streamlit as st
 from sqlalchemy import create_engine, text, inspect
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+from openpyxl import load_workbook
 
 
 # ==========================================================
@@ -40,19 +41,17 @@ st.title("📊 SCEF Data Extractor")
 # Required Streamlit Secrets:
 #
 # DATABASE_URL = "postgresql+psycopg2://..."
-#
 # SCEF_TRACKING_WO_BEARER_TOKEN = "..."
-# SCEF_MATERIAL_BEARER_TOKEN = "..."
-# SCEF_MRP_BEARER_TOKEN = "..."
 # SCEF_COMPLETE_MATERIAL_BEARER_TOKEN = "..."
+# SCEF_MRP_BEARER_TOKEN = "..."
 
 DATABASE_URL = st.secrets["DATABASE_URL"]
 
 PAGE_SIZE = 1000
 CSV_BATCH_SIZE = 5000
-DB_INSERT_BATCH_SIZE = 500
 
-EXCEL_BATCH_SIZE = 2000
+EXCEL_BATCH_SIZE = 10000
+MAX_EXCEL_BATCH_SIZE = 50000
 
 API_CONNECT_TIMEOUT = 20
 API_READ_TIMEOUT = 180
@@ -64,6 +63,8 @@ MIN_API_BATCH_SIZE = 100
 MAX_TRACKING_WO_BATCH_SIZE = 10000
 MAX_STANDARD_BATCH_SIZE = 100000
 
+PROGRESS_UPDATE_INTERVAL = 2.0
+
 
 @st.cache_resource
 def get_engine():
@@ -72,8 +73,9 @@ def get_engine():
         DATABASE_URL,
         pool_pre_ping=True,
         pool_recycle=1800,
-        pool_size=3,
-        max_overflow=2,
+        pool_size=5,
+        max_overflow=5,
+        pool_timeout=30,
         connect_args={
             "connect_timeout": 30
         }
@@ -126,38 +128,35 @@ CONFIG = {
         "response_type": "json"
     },
 
+    # ======================================================
+    # MATERIAL OVERVIEW: EXCEL EXPORT API
+    # ======================================================
+
     "Material Overview": {
 
         "title": "SCEF Material Overview",
 
         "endpoint": (
             API_BASE_URL
-            + "/api/v1/material/availability-on-stock"
+            + "/api/v1/material/"
+            "availability-on-stock/export"
         ),
 
-        "table": "material_overview",
+        "table": "complete_material_overview",
 
-        "button": "Refresh Materials",
+        "button": "Refresh Material Overview",
 
         "token_secret": (
-            "SCEF_MATERIAL_BEARER_TOKEN"
+            "SCEF_COMPLETE_MATERIAL_BEARER_TOKEN"
         ),
 
-        "default_batch_size": 1000,
+        "default_batch_size": EXCEL_BATCH_SIZE,
 
-        "max_batch_size": MAX_STANDARD_BATCH_SIZE,
+        "max_batch_size": MAX_EXCEL_BATCH_SIZE,
 
-        "default_filter": {
-            "name": "Availability status",
-            "selected": [
-                "At stock mini",
-                "Missing",
-                "OK"
-            ],
-            "currentlyShown": 100
-        },
+        "default_filter": None,
 
-        "response_type": "json"
+        "response_type": "excel"
     },
 
     "MRP Review": {
@@ -188,37 +187,6 @@ CONFIG = {
         },
 
         "response_type": "json"
-    },
-
-    # ======================================================
-    # NEW TAB: COMPLETE MATERIAL OVERVIEW
-    # ======================================================
-
-    "Complete Material Overview": {
-
-        "title": "SCEF Complete Material Overview",
-
-        "endpoint": (
-            API_BASE_URL
-            + "/api/v1/material/"
-            "availability-on-stock/export"
-        ),
-
-        "table": "complete_material_overview",
-
-        "button": "Refresh Complete Material Overview",
-
-        "token_secret": (
-            "SCEF_COMPLETE_MATERIAL_BEARER_TOKEN"
-        ),
-
-        "default_batch_size": 2000,
-
-        "max_batch_size": 10000,
-
-        "default_filter": None,
-
-        "response_type": "excel"
     }
 }
 
@@ -229,9 +197,10 @@ CONFIG = {
 
 def get_api_token(config):
 
-    secret_name = config["token_secret"]
-
-    token = st.secrets.get(secret_name, "")
+    token = st.secrets.get(
+        config["token_secret"],
+        ""
+    )
 
     if not token:
         return ""
@@ -250,9 +219,8 @@ def get_api_token(config):
 
 ALLOWED_TABLES = {
     "tracking_wo",
-    "material_overview",
-    "planned_orders",
-    "complete_material_overview"
+    "complete_material_overview",
+    "planned_orders"
 }
 
 
@@ -544,13 +512,11 @@ def get_recommendation_options(table_name):
     with engine.connect() as conn:
         rows = conn.execute(query).fetchall()
 
-    options = [
+    return ["All"] + [
         row[0]
         for row in rows
         if row[0] is not None
     ]
-
-    return ["All"] + options
 
 
 # ==========================================================
@@ -691,7 +657,7 @@ def extract_api_total(data):
 
 
 # ==========================================================
-# 14. NORMALIZE API RECORDS
+# 14. NORMALIZE JSON API RECORDS
 # ==========================================================
 
 def normalize_api_batch(items):
@@ -723,18 +689,29 @@ def normalize_api_batch(items):
 
 
 # ==========================================================
-# 15. POSTGRESQL INSERT
+# 15. FAST POSTGRESQL COPY
 # ==========================================================
 
-def copy_dataframe_to_postgresql(
-    df,
-    table_name
+def fast_copy_rows(
+    cursor,
+    table_name,
+    columns,
+    rows
 ):
 
-    if df.empty:
-        return
+    """
+    Fast PostgreSQL COPY.
 
-    columns = list(df.columns)
+    Uses the existing cursor and transaction.
+
+    No commit is performed here.
+
+    This avoids opening a new database connection
+    for every Excel batch.
+    """
+
+    if not rows:
+        return 0
 
     quoted_columns = ", ".join(
         quote_identifier(col)
@@ -746,6 +723,85 @@ def copy_dataframe_to_postgresql(
         f"({quoted_columns}) FROM STDIN"
     )
 
+    # ------------------------------------------------------
+    # PSYCOPG 3
+    # ------------------------------------------------------
+
+    if hasattr(cursor, "copy"):
+
+        with cursor.copy(copy_sql) as copy:
+
+            for row in rows:
+
+                copy.write_row(
+                    tuple(
+                        None if value is None else str(value)
+                        for value in row
+                    )
+                )
+
+        return len(rows)
+
+    # ------------------------------------------------------
+    # PSYCOPG2
+    # ------------------------------------------------------
+
+    if hasattr(cursor, "copy_expert"):
+
+        buffer = io.StringIO()
+
+        writer = csv.writer(
+            buffer,
+            quoting=csv.QUOTE_MINIMAL,
+            lineterminator="\n"
+        )
+
+        writer.writerows(rows)
+
+        buffer.seek(0)
+
+        copy_csv_sql = (
+            f"COPY {quote_identifier(table_name)} "
+            f"({quoted_columns}) "
+            "FROM STDIN WITH "
+            "(FORMAT CSV, NULL '')"
+        )
+
+        cursor.copy_expert(
+            copy_csv_sql,
+            buffer
+        )
+
+        buffer.close()
+
+        return len(rows)
+
+    raise RuntimeError(
+        "PostgreSQL COPY is not supported "
+        "by the configured database driver."
+    )
+
+
+# ==========================================================
+# 16. DATAFRAME COPY WRAPPER
+# ==========================================================
+
+def copy_dataframe_to_postgresql(
+    df,
+    table_name
+):
+
+    if df.empty:
+        return
+
+    rows = [
+        tuple(row)
+        for row in df.itertuples(
+            index=False,
+            name=None
+        )
+    ]
+
     raw_connection = engine.raw_connection()
 
     try:
@@ -754,98 +810,30 @@ def copy_dataframe_to_postgresql(
 
         try:
 
-            # PSYCOPG 3
+            fast_copy_rows(
+                cursor,
+                table_name,
+                list(df.columns),
+                rows
+            )
 
-            if hasattr(cursor, "copy"):
-
-                with cursor.copy(copy_sql) as copy:
-
-                    for row in df.itertuples(
-                        index=False,
-                        name=None
-                    ):
-
-                        copy.write_row(
-                            tuple(
-                                None if value is None else str(value)
-                                for value in row
-                            )
-                        )
-
-                raw_connection.commit()
-                return
-
-            # PSYCOPG2
-
-            elif hasattr(cursor, "copy_expert"):
-
-                buffer = io.StringIO()
-
-                writer = csv.writer(
-                    buffer,
-                    quoting=csv.QUOTE_MINIMAL,
-                    lineterminator="\n"
-                )
-
-                # Empty unquoted fields represent SQL NULL.
-                # Literal empty strings are quoted.
-
-                for row in df.itertuples(
-                    index=False,
-                    name=None
-                ):
-
-                    writer.writerow([
-                        None if value is None else str(value)
-                        for value in row
-                    ])
-
-                buffer.seek(0)
-
-                copy_csv_sql = (
-                    f"COPY {quote_identifier(table_name)} "
-                    f"({quoted_columns}) "
-                    "FROM STDIN WITH "
-                    "(FORMAT CSV, NULL '')"
-                )
-
-                cursor.copy_expert(
-                    copy_csv_sql,
-                    buffer
-                )
-
-                raw_connection.commit()
-                buffer.close()
-                return
-
-            else:
-
-                raw_connection.rollback()
+            raw_connection.commit()
 
         finally:
             cursor.close()
 
     except Exception:
+
         raw_connection.rollback()
         raise
 
     finally:
+
         raw_connection.close()
-
-    with engine.begin() as conn:
-
-        df.to_sql(
-            table_name,
-            conn,
-            if_exists="append",
-            index=False,
-            chunksize=DB_INSERT_BATCH_SIZE,
-            method=None
-        )
 
 
 # ==========================================================
-# 16. SHARED STAGING TABLE UTILITIES
+# 17. STAGING TABLE UTILITIES
 # ==========================================================
 
 def create_staging_table(
@@ -982,7 +970,7 @@ def cleanup_staging_table(staging_table):
 
 
 # ==========================================================
-# 17. API REQUEST WITH ADAPTIVE BATCH SIZE
+# 18. JSON API REQUEST
 # ==========================================================
 
 def fetch_api_page(
@@ -1035,14 +1023,10 @@ def fetch_api_page(
 
             data = response.json()
 
-            items = extract_api_items(data)
-
-            api_total = extract_api_total(data)
-
             return (
-                items,
+                extract_api_items(data),
                 current_count,
-                api_total
+                extract_api_total(data)
             )
 
         except requests.exceptions.HTTPError as error:
@@ -1056,11 +1040,9 @@ def fetch_api_page(
             if status_code in (401, 403):
                 raise
 
-            retryable = status_code in (
+            if status_code not in (
                 408, 413, 429, 500, 502, 503, 504
-            )
-
-            if not retryable:
+            ):
                 raise
 
             last_error = error
@@ -1091,10 +1073,8 @@ def fetch_api_page(
             )
 
         status_placeholder.warning(
-            "API request was slow or failed. "
             f"Retrying offset {offset:,} "
-            f"with {current_count:,} records "
-            f"per request. "
+            f"with {current_count:,} records. "
             f"Attempt {retry_number}/{MAX_API_RETRIES}."
         )
 
@@ -1104,7 +1084,7 @@ def fetch_api_page(
 
 
 # ==========================================================
-# 18. JSON API EXTRACTION TO POSTGRESQL
+# 19. JSON API EXTRACTION
 # ==========================================================
 
 def fetch_and_save_to_postgresql(
@@ -1139,7 +1119,6 @@ def fetch_and_save_to_postgresql(
 
     progress = st.progress(0)
     status = st.empty()
-    metrics_placeholder = st.empty()
 
     start_time = time.monotonic()
     previous_page_signature = None
@@ -1156,7 +1135,7 @@ def fetch_and_save_to_postgresql(
                 status.info(
                     f"Requesting page {pages + 1:,} | "
                     f"Offset: {offset:,} | "
-                    f"Batch size: {current_batch_size:,}"
+                    f"Batch: {current_batch_size:,}"
                 )
 
                 (
@@ -1212,8 +1191,7 @@ def fetch_and_save_to_postgresql(
                     and page_signature == previous_page_signature
                 ):
                     raise ValueError(
-                        "API returned an identical consecutive "
-                        "page. Existing database preserved."
+                        "API returned an identical consecutive page."
                     )
 
                 previous_page_signature = page_signature
@@ -1266,45 +1244,17 @@ def fetch_and_save_to_postgresql(
                     0.001
                 )
 
-                records_per_second = (
-                    total_records / elapsed
-                )
-
-                with metrics_placeholder.container():
-
-                    col1, col2, col3, col4 = st.columns(4)
-
-                    col1.metric(
-                        "Records Extracted",
-                        f"{total_records:,}"
-                    )
-
-                    col2.metric(
-                        "Pages Completed",
-                        f"{pages:,}"
-                    )
-
-                    col3.metric(
-                        "Current Batch",
-                        f"{current_batch_size:,}"
-                    )
-
-                    col4.metric(
-                        "Records / Second",
-                        f"{records_per_second:,.1f}"
-                    )
-
                 status.info(
                     f"Page {pages:,} completed | "
-                    f"{total_records:,} records saved"
+                    f"{total_records:,} records | "
+                    f"{elapsed:,.1f} sec"
                 )
 
                 if api_total_records is not None:
 
                     if total_records > api_total_records:
                         raise ValueError(
-                            "API returned more records than "
-                            "its reported total."
+                            "API returned more records than reported."
                         )
 
                     progress_value = min(
@@ -1343,15 +1293,13 @@ def fetch_and_save_to_postgresql(
 
         if total_records == 0:
             raise ValueError(
-                "API returned zero records. "
-                "Existing database preserved."
+                "API returned zero records."
             )
 
         if not extraction_complete:
             raise ValueError(
-                f"Extraction stopped after {pages:,} pages. "
-                "Existing database preserved. "
-                "Set Max Pages to 0 for a complete refresh."
+                "Extraction incomplete. "
+                "Set Max Pages to 0."
             )
 
         replace_database_table(
@@ -1362,14 +1310,6 @@ def fetch_and_save_to_postgresql(
         )
 
         progress.progress(1.0)
-
-        elapsed = time.monotonic() - start_time
-
-        status.success(
-            f"Extraction completed successfully. "
-            f"{total_records:,} records saved "
-            f"in {elapsed:,.1f} seconds."
-        )
 
         return total_records
 
@@ -1382,19 +1322,10 @@ def fetch_and_save_to_postgresql(
 
 
 # ==========================================================
-# 19. NEW: COMPLETE MATERIAL EXPORT PAYLOAD
+# 20. MATERIAL OVERVIEW EXPORT PAYLOAD
 # ==========================================================
 
-def build_complete_material_payload():
-
-    """
-    Payload based on the SCEF browser request.
-
-    The export endpoint returns an Excel workbook.
-
-    materialPrice=True requests material price
-    information in the export.
-    """
+def build_material_export_payload():
 
     filter_names = [
         "Material number",
@@ -1441,9 +1372,19 @@ def build_complete_material_payload():
 
     for name in filter_names:
 
+        selected = []
+
+        if name == "Availability status":
+
+            selected = [
+                "At stock mini",
+                "Missing",
+                "OK"
+            ]
+
         current_filters.append({
             "name": name,
-            "selected": [],
+            "selected": selected,
             "currentlyShown": 100,
             "label": name,
             "isPredefined": name in predefined_filters,
@@ -1451,19 +1392,6 @@ def build_complete_material_payload():
             "values": None,
             "filtered": None
         })
-
-    # The browser request applies these availability
-    # statuses to the exported material dataset.
-
-    for item in current_filters:
-
-        if item["name"] == "Availability status":
-
-            item["selected"] = [
-                "At stock mini",
-                "Missing",
-                "OK"
-            ]
 
     columns_to_export = [
         "Material n°",
@@ -1504,17 +1432,17 @@ def build_complete_material_payload():
 
 
 # ==========================================================
-# 20. NEW: DOWNLOAD COMPLETE MATERIAL EXCEL
+# 21. DOWNLOAD MATERIAL EXCEL
 # ==========================================================
 
-def download_complete_material_excel(
+def download_material_excel(
     url,
     headers,
     country,
     status_placeholder
 ):
 
-    payload = build_complete_material_payload()
+    payload = build_material_export_payload()
 
     request_headers = headers.copy()
 
@@ -1523,10 +1451,6 @@ def download_complete_material_excel(
         "officedocument.spreadsheetml.sheet,"
         "application/octet-stream,*/*"
     )
-
-    params = {
-        "country": country
-    }
 
     temp_file = tempfile.NamedTemporaryFile(
         suffix=".xlsx",
@@ -1538,11 +1462,6 @@ def download_complete_material_excel(
 
     try:
 
-        status_placeholder.info(
-            "Requesting complete material Excel "
-            "export from SCEF..."
-        )
-
         with create_api_session() as session:
 
             for attempt in range(
@@ -1552,10 +1471,14 @@ def download_complete_material_excel(
 
                 try:
 
+                    status_placeholder.info(
+                        "Downloading SCEF Material Overview..."
+                    )
+
                     with session.post(
                         url,
                         headers=request_headers,
-                        params=params,
+                        params={"country": country},
                         json=payload,
                         timeout=(
                             API_CONNECT_TIMEOUT,
@@ -1577,11 +1500,8 @@ def download_complete_material_excel(
                             "json" in content_type
                             or "text/html" in content_type
                         ):
-
                             raise ValueError(
-                                "SCEF did not return an Excel "
-                                "file. Check the token, "
-                                "endpoint and export payload."
+                                "SCEF did not return an Excel file."
                             )
 
                         downloaded_bytes = 0
@@ -1596,30 +1516,23 @@ def download_complete_material_excel(
 
                                     file.write(chunk)
 
-                                    downloaded_bytes += len(
-                                        chunk
-                                    )
+                                    downloaded_bytes += len(chunk)
 
-                        if downloaded_bytes == 0:
-                            raise ValueError(
-                                "SCEF returned an empty file."
-                            )
-
-                    # XLSX files are ZIP containers.
-                    # Validate the file signature.
+                    if downloaded_bytes == 0:
+                        raise ValueError(
+                            "Downloaded Excel file is empty."
+                        )
 
                     with open(temp_path, "rb") as file:
                         signature = file.read(4)
 
                     if signature != b"PK\x03\x04":
-
                         raise ValueError(
-                            "Downloaded response is not "
-                            "a valid XLSX file."
+                            "Invalid XLSX response."
                         )
 
                     status_placeholder.success(
-                        "Excel downloaded successfully | "
+                        "Excel downloaded | "
                         f"{downloaded_bytes / (1024 * 1024):.2f} MB"
                     )
 
@@ -1652,11 +1565,6 @@ def download_complete_material_excel(
                     if attempt > MAX_API_RETRIES:
                         raise
 
-                status_placeholder.warning(
-                    f"Retrying Excel download: "
-                    f"{attempt}/{MAX_API_RETRIES}"
-                )
-
                 time.sleep(
                     min(2 ** attempt, 8)
                 )
@@ -1670,28 +1578,27 @@ def download_complete_material_excel(
 
 
 # ==========================================================
-# 21. NEW: IMPORT COMPLETE MATERIAL EXCEL TO POSTGRESQL
+# 22. FAST EXCEL TO POSTGRESQL IMPORT
 # ==========================================================
 
-def import_complete_material_excel(
+def import_material_excel_fast(
     excel_path,
     table_name,
-    batch_size=2000
+    batch_size=10000
 ):
 
     """
-    Reads the Excel workbook in batches using openpyxl.
+    Optimized Excel import:
 
-    The complete workbook is not loaded into a
-    single pandas DataFrame.
-
-    All records are inserted into a staging table.
-
-    The existing database table is replaced only
-    after successful processing.
+    - openpyxl read_only=True
+    - No pandas DataFrame conversion
+    - Direct PostgreSQL COPY
+    - Reusable database connection
+    - 10,000-row batches
+    - Single import transaction
+    - Reduced Streamlit UI updates
+    - Atomic table replacement
     """
-
-    from openpyxl import load_workbook
 
     validate_table_name(table_name)
 
@@ -1702,16 +1609,20 @@ def import_complete_material_excel(
 
     staging_created = False
 
+    workbook = None
+    raw_connection = None
+    cursor = None
+
     total_records = 0
     batches = 0
 
     progress = st.progress(0)
     status = st.empty()
+
     metrics_placeholder = st.empty()
 
     start_time = time.monotonic()
-
-    workbook = None
+    last_ui_update = start_time
 
     try:
 
@@ -1722,7 +1633,6 @@ def import_complete_material_excel(
         )
 
         if not workbook.sheetnames:
-
             raise ValueError(
                 "Excel workbook contains no worksheets."
             )
@@ -1739,16 +1649,15 @@ def import_complete_material_excel(
         )
 
         if header_row is None:
-
             raise ValueError(
                 "Excel workbook is empty."
             )
 
-        # Normalize column names while preserving
-        # the original SCEF column labels.
+        # --------------------------------------------------
+        # NORMALIZE COLUMN NAMES
+        # --------------------------------------------------
 
         columns = []
-
         used_names = set()
 
         for index, value in enumerate(header_row):
@@ -1760,16 +1669,12 @@ def import_complete_material_excel(
             )
 
             if not column_name:
-
                 column_name = (
                     f"Unnamed_Column_{index + 1}"
                 )
 
             if column_name == "_scef_row_id":
-
-                column_name = (
-                    "source_scef_row_id"
-                )
+                column_name = "source_scef_row_id"
 
             original_name = column_name
             suffix = 2
@@ -1785,12 +1690,30 @@ def import_complete_material_excel(
             used_names.add(column_name)
             columns.append(column_name)
 
+        # --------------------------------------------------
+        # CREATE STAGING TABLE
+        # --------------------------------------------------
+
         create_staging_table(
             staging_table,
             columns
         )
 
         staging_created = True
+
+        # --------------------------------------------------
+        # OPEN ONE DATABASE CONNECTION
+        # --------------------------------------------------
+
+        raw_connection = engine.raw_connection()
+        cursor = raw_connection.cursor()
+
+        # PostgreSQL settings for the import transaction.
+        # LOCAL settings apply only until commit/rollback.
+
+        cursor.execute(
+            "SET LOCAL synchronous_commit = OFF"
+        )
 
         batch_rows = []
 
@@ -1800,9 +1723,13 @@ def import_complete_material_excel(
         )
 
         status.info(
-            "Importing complete material records "
-            "into PostgreSQL..."
+            "Importing Material Overview into "
+            "PostgreSQL using optimized COPY..."
         )
+
+        # --------------------------------------------------
+        # STREAM EXCEL ROWS
+        # --------------------------------------------------
 
         for row in rows_iterator:
 
@@ -1853,113 +1780,147 @@ def import_complete_material_excel(
                     )
                 )
 
-            batch_rows.append(normalized_row)
+            batch_rows.append(
+                tuple(normalized_row)
+            )
+
+            # ----------------------------------------------
+            # COPY BATCH
+            # ----------------------------------------------
 
             if len(batch_rows) >= batch_size:
 
-                batch_df = pd.DataFrame(
-                    batch_rows,
-                    columns=columns
+                inserted = fast_copy_rows(
+                    cursor=cursor,
+                    table_name=staging_table,
+                    columns=columns,
+                    rows=batch_rows
                 )
 
-                copy_dataframe_to_postgresql(
-                    batch_df,
-                    staging_table
-                )
-
-                total_records += len(batch_df)
+                total_records += inserted
                 batches += 1
 
-                batch_rows = []
+                batch_rows.clear()
 
-                elapsed = max(
-                    time.monotonic() - start_time,
-                    0.001
-                )
+                current_time = time.monotonic()
 
-                records_per_second = (
-                    total_records / elapsed
-                )
+                # ------------------------------------------
+                # THROTTLED UI UPDATES
+                # ------------------------------------------
 
-                with metrics_placeholder.container():
+                if (
+                    current_time - last_ui_update
+                    >= PROGRESS_UPDATE_INTERVAL
+                ):
 
-                    col1, col2, col3, col4 = st.columns(4)
-
-                    col1.metric(
-                        "Records Imported",
-                        f"{total_records:,}"
+                    elapsed = max(
+                        current_time - start_time,
+                        0.001
                     )
 
-                    col2.metric(
-                        "Batches Completed",
-                        f"{batches:,}"
+                    records_per_second = (
+                        total_records / elapsed
                     )
 
-                    col3.metric(
-                        "Import Batch Size",
-                        f"{batch_size:,}"
+                    with metrics_placeholder.container():
+
+                        col1, col2, col3, col4 = (
+                            st.columns(4)
+                        )
+
+                        col1.metric(
+                            "Records Imported",
+                            f"{total_records:,}"
+                        )
+
+                        col2.metric(
+                            "Batches Completed",
+                            f"{batches:,}"
+                        )
+
+                        col3.metric(
+                            "Import Batch Size",
+                            f"{batch_size:,}"
+                        )
+
+                        col4.metric(
+                            "Records / Second",
+                            f"{records_per_second:,.1f}"
+                        )
+
+                    progress_value = min(
+                        total_records / estimated_rows,
+                        0.99
                     )
 
-                    col4.metric(
-                        "Records / Second",
-                        f"{records_per_second:,.1f}"
+                    progress.progress(
+                        progress_value
                     )
 
-                progress_value = min(
-                    total_records / estimated_rows,
-                    0.99
-                )
+                    status.info(
+                        f"{total_records:,} records imported | "
+                        f"{elapsed:,.1f} seconds"
+                    )
 
-                progress.progress(progress_value)
+                    last_ui_update = current_time
 
-                status.info(
-                    f"{total_records:,} material records "
-                    "imported into staging table."
-                )
-
-        # Insert remaining records.
+        # --------------------------------------------------
+        # INSERT FINAL BATCH
+        # --------------------------------------------------
 
         if batch_rows:
 
-            batch_df = pd.DataFrame(
-                batch_rows,
-                columns=columns
+            inserted = fast_copy_rows(
+                cursor=cursor,
+                table_name=staging_table,
+                columns=columns,
+                rows=batch_rows
             )
 
-            copy_dataframe_to_postgresql(
-                batch_df,
-                staging_table
-            )
-
-            total_records += len(batch_df)
+            total_records += inserted
             batches += 1
 
-        if total_records == 0:
+            batch_rows.clear()
 
+        if total_records == 0:
             raise ValueError(
-                "Excel contains no material records. "
-                "Existing database preserved."
+                "Excel contains no material records."
             )
 
-        # Validate staging table record count.
+        # --------------------------------------------------
+        # VALIDATE ROW COUNT
+        # --------------------------------------------------
 
-        with engine.connect() as conn:
+        cursor.execute(
+            f"""
+            SELECT COUNT(*)
+            FROM {quote_identifier(staging_table)}
+            """
+        )
 
-            staging_count = conn.execute(
-                text(f"""
-                    SELECT COUNT(*)
-                    FROM {quote_identifier(staging_table)}
-                """)
-            ).scalar()
+        staging_count = cursor.fetchone()[0]
 
         if int(staging_count) != total_records:
 
             raise ValueError(
-                "Database record count mismatch. "
-                "Existing database preserved."
+                "PostgreSQL record count mismatch."
             )
 
-        # Replace existing data atomically.
+        # --------------------------------------------------
+        # COMMIT IMPORT
+        # --------------------------------------------------
+
+        raw_connection.commit()
+
+        cursor.close()
+        cursor = None
+
+        raw_connection.close()
+        raw_connection = None
+
+        # --------------------------------------------------
+        # ATOMIC TABLE REPLACEMENT
+        # --------------------------------------------------
 
         replace_database_table(
             staging_table=staging_table,
@@ -1970,11 +1931,41 @@ def import_complete_material_excel(
 
         progress.progress(1.0)
 
-        elapsed = time.monotonic() - start_time
+        elapsed = max(
+            time.monotonic() - start_time,
+            0.001
+        )
+
+        records_per_second = (
+            total_records / elapsed
+        )
+
+        with metrics_placeholder.container():
+
+            col1, col2, col3, col4 = st.columns(4)
+
+            col1.metric(
+                "Records Imported",
+                f"{total_records:,}"
+            )
+
+            col2.metric(
+                "Batches Completed",
+                f"{batches:,}"
+            )
+
+            col3.metric(
+                "Import Batch Size",
+                f"{batch_size:,}"
+            )
+
+            col4.metric(
+                "Records / Second",
+                f"{records_per_second:,.1f}"
+            )
 
         status.success(
-            "Complete Material Overview successfully "
-            "imported into PostgreSQL. "
+            "Material Overview imported successfully. "
             f"{total_records:,} records | "
             f"{elapsed:,.1f} seconds."
         )
@@ -1982,6 +1973,13 @@ def import_complete_material_excel(
         return total_records
 
     except Exception:
+
+        if raw_connection is not None:
+
+            try:
+                raw_connection.rollback()
+            except Exception:
+                pass
 
         if staging_created:
 
@@ -1993,15 +1991,21 @@ def import_complete_material_excel(
 
     finally:
 
+        if cursor is not None:
+            cursor.close()
+
+        if raw_connection is not None:
+            raw_connection.close()
+
         if workbook is not None:
             workbook.close()
 
 
 # ==========================================================
-# 22. NEW: COMPLETE MATERIAL REFRESH WORKFLOW
+# 23. MATERIAL OVERVIEW REFRESH WORKFLOW
 # ==========================================================
 
-def refresh_complete_material_overview(
+def refresh_material_overview(
     url,
     headers,
     country,
@@ -2009,32 +2013,20 @@ def refresh_complete_material_overview(
     batch_size
 ):
 
-    """
-    Complete workflow:
-
-    1. POST export request.
-    2. Download XLSX file.
-    3. Read Excel in batches.
-    4. Insert into PostgreSQL staging table.
-    5. Validate records.
-    6. Atomically replace existing table.
-    7. Remove temporary Excel file.
-    """
+    excel_path = None
 
     status = st.empty()
 
-    excel_path = None
-
     try:
 
-        excel_path = download_complete_material_excel(
+        excel_path = download_material_excel(
             url=url,
             headers=headers,
             country=country,
             status_placeholder=status
         )
 
-        total_records = import_complete_material_excel(
+        total_records = import_material_excel_fast(
             excel_path=excel_path,
             table_name=table_name,
             batch_size=batch_size
@@ -2048,12 +2040,11 @@ def refresh_complete_material_overview(
             excel_path
             and os.path.exists(excel_path)
         ):
-
             os.remove(excel_path)
 
 
 # ==========================================================
-# 23. CSV EXPORT
+# 24. CSV EXPORT
 # ==========================================================
 
 def export_database_to_csv(
@@ -2131,7 +2122,7 @@ def export_database_to_csv(
 
 
 # ==========================================================
-# 24. NAVIGATION
+# 25. NAVIGATION
 # ==========================================================
 
 active_tab = st.segmented_control(
@@ -2139,8 +2130,7 @@ active_tab = st.segmented_control(
     [
         "Tracking WO",
         "Material Overview",
-        "MRP Review",
-        "Complete Material Overview"
+        "MRP Review"
     ],
     default="Tracking WO"
 )
@@ -2154,15 +2144,12 @@ st.header(cfg["title"])
 
 
 # ==========================================================
-# 25. ACTIVE API CONFIGURATION
+# 26. ACTIVE API CONFIGURATION
 # ==========================================================
 
 api_url = cfg["endpoint"]
-
 origin_url = ORIGIN_URL
-
 country = COUNTRY
-
 table_name = cfg["table"]
 
 auth_token = get_api_token(cfg)
@@ -2173,7 +2160,7 @@ is_excel_export = (
 
 
 # ==========================================================
-# 26. SIDEBAR
+# 27. SIDEBAR
 # ==========================================================
 
 with st.sidebar:
@@ -2197,43 +2184,34 @@ with st.sidebar:
 
     st.divider()
 
-    # ------------------------------------------------------
-    # EXCEL EXPORT CONFIGURATION
-    # ------------------------------------------------------
-
     if is_excel_export:
 
         st.info(
-            "This tab uses the SCEF Excel export API. "
-            "The complete workbook is downloaded "
-            "and imported into PostgreSQL."
+            "Material Overview uses the SCEF "
+            "Excel export API."
         )
 
         st.caption(
-            "Endpoint: Material Availability "
-            "on Stock Export"
-        )
-
-        st.caption(
-            "Request: POST | Response: XLSX"
+            "POST request | XLSX response | "
+            "PostgreSQL COPY import"
         )
 
         batch_size = st.number_input(
             "Excel Import Batch Size",
-            min_value=100,
+            min_value=1000,
             max_value=cfg["max_batch_size"],
             value=cfg["default_batch_size"],
-            step=100,
+            step=1000,
             key=f"batch_{active_tab}"
+        )
+
+        st.caption(
+            "Recommended: 10,000 records per batch."
         )
 
         apply_filter = False
         max_pages = 0
         delay_sec = 0.0
-
-    # ------------------------------------------------------
-    # JSON API CONFIGURATION
-    # ------------------------------------------------------
 
     else:
 
@@ -2252,15 +2230,6 @@ with st.sidebar:
             step=100,
             key=f"batch_{active_tab}"
         )
-
-        if active_tab == "Tracking WO":
-
-            st.caption(
-                "Tracking WO allows requests up to "
-                "10,000 records. The application "
-                "automatically reduces batch size "
-                "if the API times out."
-            )
 
         max_pages = st.number_input(
             "Max Pages (0 = All)",
@@ -2302,126 +2271,106 @@ with st.sidebar:
     )
 
     st.caption(
-        "Saved records remain available without "
-        "a SCEF Bearer Token."
+        "Saved records remain available "
+        "without a SCEF Bearer Token."
     )
 
 
 # ==========================================================
-# 27. REFRESH DATABASE
+# 28. REFRESH DATABASE
 # ==========================================================
 
 if refresh_data:
 
-    if not auth_token:
+    headers = build_headers(
+        token=auth_token,
+        origin=origin_url
+    )
 
-        st.error(
-            "Bearer Token not configured."
-        )
+    try:
 
-    else:
+        with st.spinner(
+            "Extracting SCEF records..."
+        ):
 
-        headers = build_headers(
-            token=auth_token,
-            origin=origin_url
-        )
+            if is_excel_export:
 
-        try:
-
-            with st.spinner(
-                "Extracting SCEF records..."
-            ):
-
-                # ------------------------------------------
-                # COMPLETE MATERIAL EXCEL EXPORT
-                # ------------------------------------------
-
-                if is_excel_export:
-
-                    total_saved = (
-                        refresh_complete_material_overview(
-                            url=api_url,
-                            headers=headers,
-                            country=country,
-                            table_name=table_name,
-                            batch_size=int(batch_size)
-                        )
-                    )
-
-                # ------------------------------------------
-                # EXISTING JSON API EXTRACTION
-                # ------------------------------------------
-
-                else:
-
-                    filters = []
-
-                    if (
-                        apply_filter
-                        and cfg["default_filter"]
-                    ):
-
-                        filters = [
-                            cfg["default_filter"]
-                        ]
-
-                    total_saved = (
-                        fetch_and_save_to_postgresql(
-                            url=api_url,
-                            headers=headers,
-                            country=country,
-                            filters=filters,
-                            page_size=int(batch_size),
-                            page_limit=int(max_pages),
-                            delay=delay_sec,
-                            table_name=table_name
-                        )
-                    )
-
-            st.success(
-                f"{total_saved:,} records successfully "
-                "saved to PostgreSQL."
-            )
-
-        except requests.exceptions.HTTPError as error:
-
-            status_code = (
-                error.response.status_code
-                if error.response is not None
-                else None
-            )
-
-            if status_code in (401, 403):
-
-                st.error(
-                    "Authentication failed. "
-                    "Check the Bearer Token."
+                total_saved = refresh_material_overview(
+                    url=api_url,
+                    headers=headers,
+                    country=country,
+                    table_name=table_name,
+                    batch_size=int(batch_size)
                 )
 
             else:
 
-                st.error(
-                    f"API request failed. "
-                    f"HTTP status: {status_code}"
+                filters = []
+
+                if (
+                    apply_filter
+                    and cfg["default_filter"]
+                ):
+
+                    filters = [
+                        cfg["default_filter"]
+                    ]
+
+                total_saved = fetch_and_save_to_postgresql(
+                    url=api_url,
+                    headers=headers,
+                    country=country,
+                    filters=filters,
+                    page_size=int(batch_size),
+                    page_limit=int(max_pages),
+                    delay=delay_sec,
+                    table_name=table_name
                 )
 
-            st.info(
-                "Previously saved records were preserved."
-            )
+        st.success(
+            f"{total_saved:,} records successfully "
+            "saved to PostgreSQL."
+        )
 
-        except Exception as error:
+    except requests.exceptions.HTTPError as error:
+
+        status_code = (
+            error.response.status_code
+            if error.response is not None
+            else None
+        )
+
+        if status_code in (401, 403):
 
             st.error(
-                f"Extraction failed: {error}"
+                "Authentication failed. "
+                "Check the Bearer Token."
             )
 
-            st.info(
-                "Previously saved records were preserved."
+        else:
+
+            st.error(
+                f"API request failed. "
+                f"HTTP status: {status_code}"
             )
+
+        st.info(
+            "Previously saved records were preserved."
+        )
+
+    except Exception as error:
+
+        st.error(
+            f"Extraction failed: {error}"
+        )
+
+        st.info(
+            "Previously saved records were preserved."
+        )
 
 
 # ==========================================================
-# 28. DATABASE OVERVIEW
+# 29. DATABASE OVERVIEW
 # ==========================================================
 
 if table_exists(table_name):
@@ -2447,7 +2396,7 @@ if table_exists(table_name):
         )
 
     # ======================================================
-    # 29. SEARCH AND FILTER
+    # 30. SEARCH AND FILTER
     # ======================================================
 
     st.subheader("Search Database")
@@ -2482,7 +2431,7 @@ if table_exists(table_name):
             )
 
     # ======================================================
-    # 30. FILTERED RECORD COUNT
+    # 31. FILTERED RECORD COUNT
     # ======================================================
 
     filtered_count = count_database_records(
@@ -2496,7 +2445,7 @@ if table_exists(table_name):
     )
 
     # ======================================================
-    # 31. KPI METRICS
+    # 32. KPI METRICS
     # ======================================================
 
     col1, col2, col3 = st.columns(3)
@@ -2521,7 +2470,7 @@ if table_exists(table_name):
     st.divider()
 
     # ======================================================
-    # 32. DATABASE PAGINATION
+    # 33. DATABASE PAGINATION
     # ======================================================
 
     st.subheader("Database Records")
@@ -2548,11 +2497,9 @@ if table_exists(table_name):
         st.session_state[page_key] = 1
 
     if page_key not in st.session_state:
-
         st.session_state[page_key] = 1
 
     if st.session_state[page_key] > total_pages:
-
         st.session_state[page_key] = total_pages
 
     page_number = st.number_input(
@@ -2589,7 +2536,7 @@ if table_exists(table_name):
     )
 
     # ======================================================
-    # 33. CSV EXPORT
+    # 34. CSV EXPORT
     # ======================================================
 
     st.divider()
@@ -2628,12 +2575,9 @@ if table_exists(table_name):
                     and old_path != csv_path
                     and os.path.exists(old_path)
                 ):
-
                     os.remove(old_path)
 
-                st.session_state[export_key] = (
-                    csv_path
-                )
+                st.session_state[export_key] = csv_path
 
                 st.session_state[
                     f"export_filter_{active_tab}"
@@ -2669,9 +2613,7 @@ if table_exists(table_name):
         )
     ):
 
-        csv_size = os.path.getsize(
-            csv_path
-        )
+        csv_size = os.path.getsize(csv_path)
 
         st.caption(
             f"Prepared CSV size: "
@@ -2680,10 +2622,7 @@ if table_exists(table_name):
 
         if csv_size <= 20 * 1024 * 1024:
 
-            with open(
-                csv_path,
-                "rb"
-            ) as csv_file:
+            with open(csv_path, "rb") as csv_file:
 
                 st.download_button(
                     "📥 Download Filtered CSV",
