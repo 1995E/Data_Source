@@ -53,7 +53,7 @@ MIN_API_BATCH_SIZE = 100
 MAX_TRACKING_WO_BATCH_SIZE = 10000
 MAX_STANDARD_BATCH_SIZE = 100000
 
-EXPORT_MAX_ATTEMPTS = 2
+EXPORT_MAX_ATTEMPTS = 3
 
 ORIGIN_URL = (
     "https://azrpscefappgwst.scef.iasp.tgscloud.net"
@@ -81,7 +81,17 @@ COUNTRY = "Angola"
 #
 # Optional:
 #
-# SCEF_MATERIAL_PRICE_FALLBACK_TOKEN = "..."
+# SCEF_MATERIAL_PRICE_COLUMN_TITLES = [
+#     "Material n°",
+#     "Material description",
+#     "Manufacturer name",
+#     "Manufacturer P/N",
+#     "Material group",
+#     "Valuation Type",
+#     "Material Price"
+# ]
+#
+# SCEF_MATERIAL_PRICE_FILTERS_JSON = "[]"
 #
 # requirements.txt:
 #
@@ -214,30 +224,114 @@ CONFIG = {
             + "/api/v1/material/availability-on-stock/export"
         ),
 
-        "fallback_endpoint": (
-            API_BASE_URL
-            + "/api/v1/material/availability-on-stock"
-        ),
-
         "table": "material_price",
 
         "button": "Refresh Material Prices",
 
         "token_secret": "SCEF_MATERIAL_PRICE_BEARER_TOKEN",
 
-        "default_batch_size": 500,
+        "default_batch_size": 5000,
 
         "max_batch_size": 5000,
 
         "default_filter": None,
 
-        "api_type": "material_price"
+        "api_type": "material_price_export"
     }
 }
 
 
 # ==========================================================
-# 5. TOKEN UTILITIES
+# 5. MATERIAL PRICE EXPORT CONFIGURATION
+# ==========================================================
+
+DEFAULT_MATERIAL_PRICE_COLUMNS = [
+    "Material n°",
+    "Material description",
+    "Manufacturer name",
+    "Manufacturer P/N",
+    "Material group",
+    "Material discipline",
+    "Unit",
+    "Criticality",
+    "Plant code",
+    "Plant",
+    "Storage bin",
+    "Valuation Type",
+    "Material Price"
+]
+
+
+def get_material_price_columns():
+
+    configured = st.secrets.get(
+        "SCEF_MATERIAL_PRICE_COLUMN_TITLES",
+        DEFAULT_MATERIAL_PRICE_COLUMNS
+    )
+
+    if isinstance(configured, str):
+
+        try:
+            configured = json.loads(configured)
+
+        except json.JSONDecodeError:
+
+            configured = [
+                value.strip()
+                for value in configured.split(",")
+                if value.strip()
+            ]
+
+    if not isinstance(configured, list):
+
+        raise ValueError(
+            "SCEF_MATERIAL_PRICE_COLUMN_TITLES "
+            "must be a list."
+        )
+
+    return [
+        str(value)
+        for value in configured
+    ]
+
+
+def get_material_price_filters():
+
+    configured = st.secrets.get(
+        "SCEF_MATERIAL_PRICE_FILTERS_JSON",
+        "[]"
+    )
+
+    if isinstance(configured, str):
+
+        configured = json.loads(
+            configured
+        )
+
+    if not isinstance(configured, list):
+
+        raise ValueError(
+            "Material Price currentFilters "
+            "must be a JSON list."
+        )
+
+    return configured
+
+
+def build_material_price_payload(
+    column_titles,
+    filters
+):
+
+    return {
+        "currentFilters": filters,
+        "columnTitlesToExport": column_titles,
+        "materialPrice": True
+    }
+
+
+# ==========================================================
+# 6. TOKEN UTILITIES
 # ==========================================================
 
 def clean_token(token):
@@ -263,18 +357,8 @@ def get_api_token(config):
     )
 
 
-def get_material_price_fallback_token():
-
-    return clean_token(
-        st.secrets.get(
-            "SCEF_MATERIAL_PRICE_FALLBACK_TOKEN",
-            ""
-        )
-    )
-
-
 # ==========================================================
-# 6. DATABASE UTILITIES
+# 7. DATABASE UTILITIES
 # ==========================================================
 
 ALLOWED_TABLES = {
@@ -343,7 +427,7 @@ def get_database_size():
 
 
 # ==========================================================
-# 7. INITIALIZE DATABASE
+# 8. INITIALIZE DATABASE
 # ==========================================================
 
 def initialize_database():
@@ -366,7 +450,7 @@ initialize_database()
 
 
 # ==========================================================
-# 8. REFRESH HISTORY
+# 9. REFRESH HISTORY
 # ==========================================================
 
 def get_last_refresh(table_name):
@@ -393,7 +477,7 @@ def get_last_refresh(table_name):
 
 
 # ==========================================================
-# 9. SQL FILTERING
+# 10. SQL FILTERING
 # ==========================================================
 
 def build_sql_filter(
@@ -482,7 +566,7 @@ def build_sql_filter(
 
 
 # ==========================================================
-# 10. DATABASE RECORD COUNT
+# 11. DATABASE RECORD COUNT
 # ==========================================================
 
 def count_database_records(
@@ -519,7 +603,7 @@ def count_database_records(
 
 
 # ==========================================================
-# 11. DATABASE PAGINATION
+# 12. DATABASE PAGINATION
 # ==========================================================
 
 def load_database_page(
@@ -578,7 +662,7 @@ def load_database_page(
 
 
 # ==========================================================
-# 12. RECOMMENDATION OPTIONS
+# 13. RECOMMENDATION OPTIONS
 # ==========================================================
 
 def get_recommendation_options(table_name):
@@ -631,7 +715,7 @@ def get_recommendation_options(table_name):
 
 
 # ==========================================================
-# 13. API HEADERS
+# 14. API HEADERS
 # ==========================================================
 
 def build_headers(token, origin):
@@ -659,7 +743,7 @@ def build_headers(token, origin):
 
 
 # ==========================================================
-# 14. API SESSION
+# 15. API SESSION
 # ==========================================================
 
 def create_api_session():
@@ -695,7 +779,7 @@ def create_api_session():
 
 
 # ==========================================================
-# 15. API RESPONSE PARSER
+# 16. API RESPONSE PARSER
 # ==========================================================
 
 def extract_api_items(data):
@@ -790,7 +874,7 @@ def extract_api_total(data):
 
 
 # ==========================================================
-# 16. NORMALIZE DATA
+# 17. NORMALIZE DATA
 # ==========================================================
 
 def normalize_api_batch(items):
@@ -826,7 +910,7 @@ def normalize_api_batch(items):
 
 
 # ==========================================================
-# 17. POSTGRESQL COPY
+# 18. POSTGRESQL COPY
 # ==========================================================
 
 def copy_dataframe_to_postgresql(
@@ -859,10 +943,6 @@ def copy_dataframe_to_postgresql(
 
         try:
 
-            # ------------------------------------------
-            # PSYCOPG 3
-            # ------------------------------------------
-
             if hasattr(cursor, "copy"):
 
                 with cursor.copy(
@@ -884,12 +964,7 @@ def copy_dataframe_to_postgresql(
                         )
 
                 raw_connection.commit()
-
                 return
-
-            # ------------------------------------------
-            # PSYCOPG2
-            # ------------------------------------------
 
             elif hasattr(
                 cursor,
@@ -931,9 +1006,7 @@ def copy_dataframe_to_postgresql(
                 )
 
                 raw_connection.commit()
-
                 buffer.close()
-
                 return
 
             else:
@@ -968,7 +1041,7 @@ def copy_dataframe_to_postgresql(
 
 
 # ==========================================================
-# 18. STAGING TABLE UTILITIES
+# 19. STAGING TABLE UTILITIES
 # ==========================================================
 
 def create_staging_table(
@@ -1115,7 +1188,7 @@ def remove_staging_table(
 
 
 # ==========================================================
-# 19. ADAPTIVE PAGINATED API REQUEST
+# 20. ADAPTIVE PAGINATED API REQUEST
 # ==========================================================
 
 def fetch_api_page(
@@ -1248,7 +1321,7 @@ def fetch_api_page(
 
 
 # ==========================================================
-# 20. STANDARD PAGINATED EXTRACTION
+# 21. STANDARD PAGINATED EXTRACTION
 # ==========================================================
 
 def fetch_and_save_to_postgresql(
@@ -1353,8 +1426,7 @@ def fetch_and_save_to_postgresql(
                 if len(items) > actual_request_size:
 
                     raise ValueError(
-                        "API returned more records than "
-                        "requested."
+                        "API returned more records than requested."
                     )
 
                 page_signature = hashlib.sha256(
@@ -1437,10 +1509,6 @@ def fetch_and_save_to_postgresql(
                     0.001
                 )
 
-                records_per_second = (
-                    total_records / elapsed
-                )
-
                 with metrics_placeholder.container():
 
                     col1, col2, col3, col4 = (
@@ -1464,7 +1532,7 @@ def fetch_and_save_to_postgresql(
 
                     col4.metric(
                         "Records / Second",
-                        f"{records_per_second:,.1f}"
+                        f"{total_records / elapsed:,.1f}"
                     )
 
                 status.info(
@@ -1563,7 +1631,7 @@ def fetch_and_save_to_postgresql(
 
 
 # ==========================================================
-# 21. MATERIAL PRICE COLUMN DETECTION
+# 22. MATERIAL PRICE COLUMN DETECTION
 # ==========================================================
 
 def normalize_column_name(column):
@@ -1591,22 +1659,11 @@ def find_valuation_column(df):
 
     raise ValueError(
         "Valuation Type column not found. "
-        "The SCEF response may not contain "
-        "material valuation details. "
         f"Available columns: {list(df.columns)}"
     )
 
 
 def find_price_columns(df):
-
-    """
-    Identify price-related columns.
-
-    This prevents the Material Price table
-    from being populated with material
-    availability records that contain no
-    price information.
-    """
 
     candidates = {
         "price",
@@ -1654,10 +1711,8 @@ def validate_material_price_columns(df):
     if not price_columns:
 
         raise ValueError(
-            "The API response contains no recognized "
-            "material price column. "
-            "Material Price extraction was stopped "
-            "to prevent saving incomplete data. "
+            "No recognized Material Price column "
+            "was found in the export. "
             f"Available columns: {list(df.columns)}"
         )
 
@@ -1668,7 +1723,7 @@ def validate_material_price_columns(df):
 
 
 # ==========================================================
-# 22. MATERIAL PRICE BLOC FILTER
+# 23. BLOC VALUATION FILTER
 # ==========================================================
 
 def filter_bloc_materials(df):
@@ -1698,24 +1753,29 @@ def filter_bloc_materials(df):
 
 
 # ==========================================================
-# 23. MATERIAL PRICE EXPORT DOWNLOAD
+# 24. MATERIAL PRICE POST EXPORT
 # ==========================================================
 
 def download_material_price_export(
     url,
     token,
     country,
+    payload,
     status_placeholder
 ):
 
     """
-    Attempt the SCEF export endpoint.
+    IMPORTANT:
 
-    HTTP 500, 502, 503, and 504 are retried
-    a limited number of times.
+    The SCEF Material Price export uses POST.
 
-    If the export continues to fail, the
-    caller can switch to the paginated API.
+    Query parameter:
+        country=Angola
+
+    JSON body:
+        currentFilters
+        columnTitlesToExport
+        materialPrice=true
     """
 
     headers = build_headers(
@@ -1728,7 +1788,8 @@ def download_material_price_export(
         "application/vnd.openxmlformats-"
         "officedocument.spreadsheetml.sheet, "
         "application/vnd.ms-excel, "
-        "application/json, */*"
+        "application/json, "
+        "application/octet-stream, */*"
     )
 
     last_error = None
@@ -1743,7 +1804,8 @@ def download_material_price_export(
         try:
 
             status_placeholder.info(
-                "Downloading Material Price export. "
+                "Requesting Material Price export "
+                "using POST. "
                 f"Attempt {attempt}/"
                 f"{EXPORT_MAX_ATTEMPTS}."
             )
@@ -1758,12 +1820,13 @@ def download_material_price_export(
 
             with create_api_session() as session:
 
-                with session.get(
+                with session.post(
                     url,
                     headers=headers,
                     params={
                         "country": country
                     },
+                    json=payload,
                     timeout=(
                         API_CONNECT_TIMEOUT,
                         EXPORT_READ_TIMEOUT
@@ -1811,8 +1874,7 @@ def download_material_price_export(
 
                 return (
                     temp_path,
-                    "xlsx",
-                    content_type
+                    "xlsx"
                 )
 
             if signature.startswith(
@@ -1821,8 +1883,7 @@ def download_material_price_export(
 
                 return (
                     temp_path,
-                    "xls",
-                    content_type
+                    "xls"
                 )
 
             if (
@@ -1834,14 +1895,12 @@ def download_material_price_export(
 
                 return (
                     temp_path,
-                    "json",
-                    content_type
+                    "json"
                 )
 
             return (
                 temp_path,
-                "csv",
-                content_type
+                "csv"
             )
 
         except requests.exceptions.HTTPError as error:
@@ -1855,7 +1914,6 @@ def download_material_price_export(
             )
 
             if status_code in (401, 403):
-
                 raise
 
             if status_code not in (
@@ -1866,14 +1924,11 @@ def download_material_price_export(
                 503,
                 504
             ):
-
                 raise
 
             status_placeholder.warning(
-                f"Export endpoint returned HTTP "
-                f"{status_code}. "
-                "A fallback will be attempted "
-                "if the export remains unavailable."
+                f"Export returned HTTP {status_code}. "
+                "Retrying the POST request."
             )
 
         except (
@@ -1885,7 +1940,7 @@ def download_material_price_export(
 
             status_placeholder.warning(
                 "Export request timed out or "
-                "the connection failed."
+                "connection failed."
             )
 
         finally:
@@ -1893,13 +1948,16 @@ def download_material_price_export(
             if (
                 temp_path
                 and os.path.exists(temp_path)
-                and last_error is not None
             ):
 
-                try:
-                    os.remove(temp_path)
-                except OSError:
-                    pass
+                # Successful downloads are returned
+                # before this cleanup is reached.
+                if last_error is not None:
+
+                    try:
+                        os.remove(temp_path)
+                    except OSError:
+                        pass
 
         if attempt < EXPORT_MAX_ATTEMPTS:
 
@@ -1908,13 +1966,15 @@ def download_material_price_export(
             )
 
     raise RuntimeError(
-        "SCEF export endpoint unavailable "
-        "after retries."
+        "Material Price POST export failed "
+        "after retries. Check the exact "
+        "columnTitlesToExport and currentFilters "
+        "values from the browser payload."
     ) from last_error
 
 
 # ==========================================================
-# 24. MATERIAL PRICE FILE READER
+# 25. MATERIAL PRICE FILE READER
 # ==========================================================
 
 def read_material_price_export(
@@ -1970,10 +2030,6 @@ def read_material_price_export(
             )
         ]
 
-    # ----------------------------------------------
-    # CSV
-    # ----------------------------------------------
-
     with open(
         temp_path,
         "r",
@@ -2010,22 +2066,12 @@ def read_material_price_export(
 
 
 # ==========================================================
-# 25. MATERIAL PRICE EXTRACTION ENGINE
+# 26. MATERIAL PRICE DATABASE SAVE
 # ==========================================================
 
 def save_material_price_batches(
-    data_iterator,
-    source_name
+    data_iterator
 ):
-
-    """
-    Save only valid BLOC-* valuation records.
-
-    Requires both valuation type and at least
-    one recognized price column.
-
-    Uses a staging table and atomic replacement.
-    """
 
     table_name = "material_price"
 
@@ -2059,17 +2105,9 @@ def save_material_price_batches(
                 source_df
             )
 
-            # ------------------------------------------
-            # VALIDATE REQUIRED FIELDS
-            # ------------------------------------------
-
             validate_material_price_columns(
                 source_df
             )
-
-            # ------------------------------------------
-            # FILTER BLOC VALUATION TYPES
-            # ------------------------------------------
 
             bloc_df = filter_bloc_materials(
                 source_df
@@ -2169,9 +2207,9 @@ def save_material_price_batches(
                 )
 
             status.info(
-                f"Source: {source_name} | "
-                f"Processed {total_source_records:,} | "
-                f"BLOC records {total_bloc_records:,}"
+                f"Processed {total_source_records:,} "
+                f"source records | "
+                f"{total_bloc_records:,} BLOC records."
             )
 
             progress.progress(
@@ -2185,7 +2223,7 @@ def save_material_price_batches(
         if total_source_records == 0:
 
             raise ValueError(
-                "No material price records returned."
+                "Material Price export returned no records."
             )
 
         if total_bloc_records == 0:
@@ -2204,8 +2242,7 @@ def save_material_price_batches(
         progress.progress(1.0)
 
         status.success(
-            f"Material Price completed using "
-            f"{source_name}. "
+            f"Material Price completed. "
             f"{total_bloc_records:,} BLOC-* "
             "records saved."
         )
@@ -2224,278 +2261,52 @@ def save_material_price_batches(
 
 
 # ==========================================================
-# 26. MATERIAL PRICE PAGINATED FALLBACK
-# ==========================================================
-
-def material_price_fallback_generator(
-    token,
-    batch_size,
-    country,
-    delay,
-    status_placeholder
-):
-
-    """
-    Retrieve material records through the
-    standard paginated Material Overview API.
-
-    The caller validates valuation and price
-    columns before saving.
-    """
-
-    url = CONFIG[
-        "Material Price"
-    ]["fallback_endpoint"]
-
-    headers = build_headers(
-        token,
-        ORIGIN_URL
-    )
-
-    offset = 0
-    pages = 0
-    total_records = 0
-
-    previous_signature = None
-
-    api_total = None
-
-    current_batch_size = int(
-        batch_size
-    )
-
-    with create_api_session() as session:
-
-        while True:
-
-            status_placeholder.info(
-                "Material Price fallback | "
-                f"Page {pages + 1:,} | "
-                f"Offset {offset:,} | "
-                f"Batch {current_batch_size:,}"
-            )
-
-            (
-                items,
-                actual_batch_size,
-                reported_total
-            ) = fetch_api_page(
-                session=session,
-                url=url,
-                headers=headers,
-                country=country,
-                filters=[],
-                offset=offset,
-                requested_count=current_batch_size,
-                min_batch_size=MIN_API_BATCH_SIZE,
-                status_placeholder=status_placeholder
-            )
-
-            current_batch_size = (
-                actual_batch_size
-            )
-
-            if reported_total is not None:
-
-                api_total = reported_total
-
-            if not items:
-                break
-
-            if not all(
-                isinstance(item, dict)
-                for item in items
-            ):
-
-                raise ValueError(
-                    "Fallback API returned invalid records."
-                )
-
-            if len(items) > actual_batch_size:
-
-                raise ValueError(
-                    "Fallback API returned more records "
-                    "than requested."
-                )
-
-            signature = hashlib.sha256(
-                json.dumps(
-                    items,
-                    sort_keys=True,
-                    default=str
-                ).encode("utf-8")
-            ).hexdigest()
-
-            if (
-                previous_signature is not None
-                and signature == previous_signature
-            ):
-
-                raise ValueError(
-                    "Fallback API repeated the previous page."
-                )
-
-            previous_signature = signature
-
-            batch_df = pd.DataFrame(
-                items
-            )
-
-            # Validate before continuing through
-            # the entire material dataset.
-
-            validate_material_price_columns(
-                batch_df
-            )
-
-            yield batch_df
-
-            count = len(items)
-
-            total_records += count
-            offset += count
-            pages += 1
-
-            if (
-                api_total is not None
-                and total_records >= api_total
-            ):
-                break
-
-            if delay > 0:
-                time.sleep(delay)
-
-
-# ==========================================================
 # 27. MATERIAL PRICE MAIN REFRESH
 # ==========================================================
 
 def refresh_material_price(
     token,
-    batch_size,
-    delay,
-    enable_fallback=True
+    column_titles,
+    filters
 ):
-
-    """
-    Strategy:
-
-    1. Try SCEF export endpoint.
-    2. Retry temporary server errors.
-    3. If unavailable, use paginated fallback.
-    4. Validate valuation and price columns.
-    5. Keep only BLOC-* records.
-    6. Atomically replace PostgreSQL table.
-    """
 
     status = st.empty()
 
     temp_path = None
 
-    export_error = None
+    payload = build_material_price_payload(
+        column_titles=column_titles,
+        filters=filters
+    )
 
     try:
 
-        # ----------------------------------------------
-        # PRIMARY: EXPORT ENDPOINT
-        # ----------------------------------------------
-
-        try:
-
-            (
-                temp_path,
-                export_format,
-                content_type
-            ) = download_material_price_export(
-                url=CONFIG[
-                    "Material Price"
-                ]["endpoint"],
-                token=token,
-                country=COUNTRY,
-                status_placeholder=status
-            )
-
-            status.success(
-                "Material Price export downloaded. "
-                f"Format: {export_format.upper()}."
-            )
-
-            data_iterator = read_material_price_export(
-                temp_path,
-                export_format
-            )
-
-            return save_material_price_batches(
-                data_iterator,
-                source_name="SCEF Export API"
-            )
-
-        except requests.exceptions.HTTPError as error:
-
-            status_code = (
-                error.response.status_code
-                if error.response is not None
-                else None
-            )
-
-            if status_code in (401, 403):
-                raise
-
-            export_error = error
-
-        except Exception as error:
-
-            export_error = error
-
-        # ----------------------------------------------
-        # FALLBACK CONTROL
-        # ----------------------------------------------
-
-        if not enable_fallback:
-
-            raise RuntimeError(
-                "Material Price export failed. "
-                f"Reason: {export_error}"
-            ) from export_error
-
-        status.warning(
-            "Material Price export unavailable. "
-            "Switching to paginated Material Overview API."
+        (
+            temp_path,
+            export_format
+        ) = download_material_price_export(
+            url=CONFIG[
+                "Material Price"
+            ]["endpoint"],
+            token=token,
+            country=COUNTRY,
+            payload=payload,
+            status_placeholder=status
         )
 
-        # Optional dedicated fallback token.
-        # Otherwise use the Material Price token.
-
-        fallback_token = (
-            get_material_price_fallback_token()
-            or token
+        status.success(
+            "Material Price export downloaded. "
+            f"Format: {export_format.upper()}."
         )
 
-        fallback_iterator = (
-            material_price_fallback_generator(
-                token=fallback_token,
-                batch_size=batch_size,
-                country=COUNTRY,
-                delay=delay,
-                status_placeholder=status
-            )
+        data_iterator = read_material_price_export(
+            temp_path,
+            export_format
         )
 
-        try:
-
-            return save_material_price_batches(
-                fallback_iterator,
-                source_name="Paginated Material API"
-            )
-
-        except Exception as fallback_error:
-
-            raise RuntimeError(
-                "Material Price extraction failed. "
-                f"Export error: {export_error}. "
-                f"Fallback error: {fallback_error}. "
-                "Existing PostgreSQL data preserved."
-            ) from fallback_error
+        return save_material_price_batches(
+            data_iterator
+        )
 
     finally:
 
@@ -2690,66 +2501,67 @@ with st.sidebar:
 
     st.divider()
 
-    # ----------------------------------------------
-    # MATERIAL PRICE SETTINGS
-    # ----------------------------------------------
-
     if is_material_price:
 
         st.subheader(
-            "Material Price Settings"
+            "Material Price Export"
         )
 
         st.info(
-            "Only valuation types starting "
-            "with BLOC- will be retained."
+            "Uses POST export with "
+            "materialPrice=true."
         )
 
-        enable_fallback = st.checkbox(
-            "Enable Paginated API Fallback",
-            value=True,
-            key="material_price_fallback"
+        st.caption(
+            "Only valuation types beginning "
+            "with BLOC- are retained."
         )
 
-        batch_size = st.number_input(
-            "Fallback Rows per API Call",
-            min_value=100,
-            max_value=5000,
-            value=500,
-            step=100,
-            key="material_price_batch"
-        )
+        column_titles = get_material_price_columns()
 
-        delay_sec = st.slider(
-            "Fallback Delay Between Calls (sec)",
-            min_value=0.0,
-            max_value=3.0,
-            value=0.2,
-            step=0.1,
-            key="material_price_delay"
-        )
+        filters = get_material_price_filters()
 
-        apply_filter = False
+        with st.expander(
+            "Export Payload Configuration"
+        ):
+
+            column_titles_text = st.text_area(
+                "Column Titles to Export (JSON)",
+                value=json.dumps(
+                    column_titles,
+                    ensure_ascii=False,
+                    indent=2
+                ),
+                height=250,
+                key="material_price_columns"
+            )
+
+            filters_text = st.text_area(
+                "Current Filters (JSON)",
+                value=json.dumps(
+                    filters,
+                    ensure_ascii=False,
+                    indent=2
+                ),
+                height=150,
+                key="material_price_filters"
+            )
+
+            st.caption(
+                "Use the exact values shown in "
+                "the SCEF browser Network payload "
+                "when available."
+            )
+
+        batch_size = 0
         max_pages = 0
-
-        st.caption(
-            "The application first attempts the "
-            "SCEF export endpoint. If it fails, "
-            "the paginated API is used."
-        )
-
-        st.caption(
-            "The fallback must contain both "
-            "valuation type and price columns."
-        )
-
-    # ----------------------------------------------
-    # STANDARD API SETTINGS
-    # ----------------------------------------------
+        delay_sec = 0
+        apply_filter = False
 
     else:
 
-        enable_fallback = False
+        column_titles_text = "[]"
+        filters_text = "[]"
 
         apply_filter = st.checkbox(
             "Apply Default Filter",
@@ -2774,8 +2586,8 @@ with st.sidebar:
             st.caption(
                 "Tracking WO supports requests up "
                 "to 10,000 records. The application "
-                "automatically reduces the batch "
-                "size if the API times out."
+                "automatically reduces batch size "
+                "if the API times out."
             )
 
         max_pages = st.number_input(
@@ -2853,22 +2665,39 @@ if refresh_data:
                 "Extracting SCEF records..."
             ):
 
-                # --------------------------------------
-                # MATERIAL PRICE
-                # --------------------------------------
-
                 if is_material_price:
+
+                    column_titles = json.loads(
+                        column_titles_text
+                    )
+
+                    filters = json.loads(
+                        filters_text
+                    )
+
+                    if not isinstance(
+                        column_titles,
+                        list
+                    ):
+
+                        raise ValueError(
+                            "Column titles must be a JSON list."
+                        )
+
+                    if not isinstance(
+                        filters,
+                        list
+                    ):
+
+                        raise ValueError(
+                            "Current filters must be a JSON list."
+                        )
 
                     total_saved = refresh_material_price(
                         token=auth_token,
-                        batch_size=int(batch_size),
-                        delay=delay_sec,
-                        enable_fallback=enable_fallback
+                        column_titles=column_titles,
+                        filters=filters
                     )
-
-                # --------------------------------------
-                # STANDARD APIS
-                # --------------------------------------
 
                 else:
 
