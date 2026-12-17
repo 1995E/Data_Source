@@ -366,9 +366,10 @@ MAX_API_RETRIES = 3
 MIN_API_BATCH_SIZE = 100
 
 MAX_TRACKING_WO_BATCH_SIZE = 10000
-
-# NEW: TRACKING PR CONFIGURATION
 MAX_TRACKING_PR_BATCH_SIZE = 10000
+
+# NEW: TRACKING PO CONFIGURATION
+MAX_TRACKING_PO_BATCH_SIZE = 10000
 
 MAX_STANDARD_BATCH_SIZE = 100000
 
@@ -507,7 +508,7 @@ CONFIG = {
     },
 
     # ======================================================
-    # NEW TAB: TRACKING PR
+    # TRACKING PR
     # ======================================================
 
     "Tracking PR": {
@@ -530,6 +531,36 @@ CONFIG = {
         "default_batch_size": 2000,
 
         "max_batch_size": MAX_TRACKING_PR_BATCH_SIZE,
+
+        "default_filter": None,
+
+        "response_type": "json"
+    },
+
+    # ======================================================
+    # NEW TAB: TRACKING PO
+    # ======================================================
+
+    "Tracking PO": {
+
+        "title": "SCEF Tracking Purchase Orders",
+
+        "endpoint": (
+            API_BASE_URL
+            + "/api/v1/po/tracking-for-po"
+        ),
+
+        "table": "tracking_po",
+
+        "button": "Refresh Tracking PO",
+
+        "token_secret": (
+            "SCEF_TRACKING_PO_BEARER_TOKEN"
+        ),
+
+        "default_batch_size": 2000,
+
+        "max_batch_size": MAX_TRACKING_PO_BATCH_SIZE,
 
         "default_filter": None,
 
@@ -568,9 +599,10 @@ ALLOWED_TABLES = {
     "tracking_wo",
     "complete_material_overview",
     "planned_orders",
+    "tracking_pr",
 
     # NEW
-    "tracking_pr"
+    "tracking_po"
 }
 
 
@@ -1144,9 +1176,6 @@ def fast_copy_rows(
             lineterminator="\n"
         )
 
-        # Quote all non-NULL values so literal \N
-        # cannot be mistaken for SQL NULL.
-
         for row in rows:
 
             writer.writerow([
@@ -1399,7 +1428,7 @@ def fetch_api_page(
     while True:
 
         # Compatible with Tracking WO, Tracking PR,
-        # and MRP Review API payloads.
+        # Tracking PO and MRP Review.
 
         payload = {
             "apiName": None,
@@ -1733,10 +1762,6 @@ def fetch_and_save_to_postgresql(
 
                     extraction_complete = True
                     break
-
-                # A short page may indicate the final page.
-                # Request the next offset to confirm when
-                # the API does not provide a total count.
 
                 if delay > 0:
 
@@ -2594,7 +2619,7 @@ st.markdown(
 # 28. NAVIGATION
 # ==========================================================
 
-# UPDATED: TRACKING PR ADDED
+# UPDATED: TRACKING PO ADDED
 
 active_tab = st.segmented_control(
     "Workspace",
@@ -2602,7 +2627,8 @@ active_tab = st.segmented_control(
         "Tracking WO",
         "Material Overview",
         "MRP Review",
-        "Tracking PR"
+        "Tracking PR",
+        "Tracking PO"
     ],
     default="Tracking WO",
     label_visibility="collapsed"
@@ -2952,7 +2978,7 @@ if table_exists(table_name):
             search_term = st.text_input(
                 "Search Records",
                 placeholder=(
-                    "Search WO, PR, material, plant, "
+                    "Search WO, PR, PO, material, plant, "
                     "description or other fields..."
                 ),
                 key=f"search_{active_tab}"
