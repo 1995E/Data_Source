@@ -8,8 +8,10 @@ import math
 import tempfile
 import hashlib
 import logging
+import html
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date
+from decimal import Decimal
 
 import pandas as pd
 import requests
@@ -26,16 +28,395 @@ from openpyxl import load_workbook
 # ==========================================================
 
 st.set_page_config(
-    page_title="SCEF Extractor",
+    page_title="SCEF | Data Intelligence",
     page_icon="📊",
-    layout="wide"
+    layout="wide",
+    initial_sidebar_state="expanded"
 )
-
-st.title("📊 SCEF Data Extractor")
 
 
 # ==========================================================
-# 2. DATABASE CONFIGURATION
+# 2. MODERN ENTERPRISE CSS
+# ==========================================================
+
+st.markdown(
+    """
+<style>
+
+/* ======================================================
+   GLOBAL VARIABLES
+====================================================== */
+
+:root {
+    --primary: #0F172A;
+    --secondary: #2563EB;
+    --accent: #06B6D4;
+    --background: #F3F6FB;
+    --card: #FFFFFF;
+    --text: #0F172A;
+    --muted: #64748B;
+    --border: #E2E8F0;
+    --success: #10B981;
+    --danger: #EF4444;
+}
+
+/* ======================================================
+   MAIN APPLICATION
+====================================================== */
+
+.stApp {
+    background: #F3F6FB;
+    color: #0F172A;
+}
+
+.block-container {
+    max-width: 1650px;
+    padding-top: 1.4rem;
+    padding-bottom: 3rem;
+}
+
+/* ======================================================
+   SIDEBAR
+====================================================== */
+
+section[data-testid="stSidebar"] {
+    background: #0F172A;
+}
+
+section[data-testid="stSidebar"] h1,
+section[data-testid="stSidebar"] h2,
+section[data-testid="stSidebar"] h3 {
+    color: #FFFFFF;
+}
+
+section[data-testid="stSidebar"] p,
+section[data-testid="stSidebar"] label {
+    color: #CBD5E1;
+}
+
+section[data-testid="stSidebar"] [data-testid="stMetricValue"] {
+    color: #FFFFFF;
+}
+
+section[data-testid="stSidebar"] [data-testid="stMetricLabel"] {
+    color: #CBD5E1;
+}
+
+/* ======================================================
+   APPLICATION HEADER
+====================================================== */
+
+.scef-header {
+    background: linear-gradient(
+        120deg,
+        #0F172A 0%,
+        #172554 55%,
+        #1D4ED8 100%
+    );
+
+    padding: 32px 36px;
+    border-radius: 18px;
+    margin-bottom: 24px;
+    color: #FFFFFF;
+
+    box-shadow:
+        0 12px 35px rgba(15, 23, 42, 0.14);
+}
+
+.scef-header h1 {
+    color: #FFFFFF;
+    font-size: 31px;
+    font-weight: 750;
+    margin: 0 0 8px 0;
+}
+
+.scef-header p {
+    color: #CBD5E1;
+    font-size: 14px;
+    margin: 0;
+}
+
+/* ======================================================
+   SECTION HEADERS
+====================================================== */
+
+.section-title {
+    font-size: 19px;
+    font-weight: 700;
+    color: #0F172A;
+    margin-bottom: 6px;
+}
+
+.section-subtitle {
+    font-size: 13px;
+    color: #64748B;
+    margin-bottom: 18px;
+}
+
+/* ======================================================
+   KPI CARDS
+====================================================== */
+
+.kpi-card {
+    background: #FFFFFF;
+    padding: 23px;
+    border-radius: 16px;
+    border: 1px solid #E2E8F0;
+
+    box-shadow:
+        0 4px 18px rgba(15, 23, 42, 0.04);
+
+    min-height: 145px;
+}
+
+.kpi-label {
+    font-size: 12px;
+    font-weight: 650;
+    color: #64748B;
+    text-transform: uppercase;
+    letter-spacing: 0.7px;
+}
+
+.kpi-value {
+    font-size: 29px;
+    font-weight: 750;
+    color: #0F172A;
+    margin-top: 12px;
+    overflow-wrap: anywhere;
+}
+
+.kpi-footer {
+    font-size: 12px;
+    color: #94A3B8;
+    margin-top: 7px;
+}
+
+/* ======================================================
+   NAVIGATION
+====================================================== */
+
+div[data-testid="stSegmentedControl"] {
+    background: #FFFFFF;
+    padding: 10px;
+    border-radius: 14px;
+    border: 1px solid #E2E8F0;
+    margin-bottom: 18px;
+}
+
+/* ======================================================
+   CONTAINERS
+====================================================== */
+
+div[data-testid="stVerticalBlockBorderWrapper"] {
+    border-radius: 16px;
+}
+
+div[data-testid="stDataFrame"] {
+    border-radius: 12px;
+    overflow: hidden;
+}
+
+/* ======================================================
+   BUTTONS
+====================================================== */
+
+.stButton > button[kind="primary"] {
+    background: #2563EB;
+    border: none;
+    border-radius: 9px;
+    font-weight: 650;
+    min-height: 43px;
+}
+
+.stButton > button[kind="primary"]:hover {
+    background: #1D4ED8;
+}
+
+.stButton > button[kind="secondary"] {
+    border-radius: 9px;
+    font-weight: 600;
+}
+
+.stDownloadButton > button {
+    border-radius: 9px;
+    min-height: 43px;
+}
+
+/* ======================================================
+   INPUT CONTROLS
+====================================================== */
+
+div[data-baseweb="input"] {
+    border-radius: 9px;
+}
+
+div[data-baseweb="select"] {
+    border-radius: 9px;
+}
+
+/* ======================================================
+   STATUS BADGES
+====================================================== */
+
+.status-online {
+    display: inline-block;
+    padding: 7px 13px;
+    background: #DCFCE7;
+    color: #166534;
+    border-radius: 20px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.status-offline {
+    display: inline-block;
+    padding: 7px 13px;
+    background: #FEE2E2;
+    color: #991B1B;
+    border-radius: 20px;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+/* ======================================================
+   FOOTER
+====================================================== */
+
+.scef-footer {
+    text-align: center;
+    padding: 25px;
+    color: #94A3B8;
+    font-size: 12px;
+    margin-top: 35px;
+    border-top: 1px solid #E2E8F0;
+}
+
+/* ======================================================
+   RESPONSIVE
+====================================================== */
+
+@media (max-width: 768px) {
+
+    .block-container {
+        padding-left: 1rem;
+        padding-right: 1rem;
+    }
+
+    .scef-header {
+        padding: 22px;
+    }
+
+    .scef-header h1 {
+        font-size: 23px;
+    }
+
+    .kpi-value {
+        font-size: 23px;
+    }
+
+}
+
+@media (prefers-color-scheme: dark) {
+
+    .stApp {
+        background: #0B1220;
+        color: #E2E8F0;
+    }
+
+    .kpi-card {
+        background: #172033;
+        border-color: #334155;
+    }
+
+    .kpi-label,
+    .section-subtitle {
+        color: #94A3B8;
+    }
+
+    .kpi-value,
+    .section-title {
+        color: #F8FAFC;
+    }
+
+    .kpi-footer {
+        color: #94A3B8;
+    }
+
+    div[data-testid="stSegmentedControl"] {
+        background: #172033;
+        border-color: #334155;
+    }
+
+}
+
+</style>
+""",
+    unsafe_allow_html=True
+)
+
+
+# ==========================================================
+# 3. UI HELPER FUNCTIONS
+# ==========================================================
+
+def render_kpi(label, value, footer=""):
+
+    st.markdown(
+        f"""
+        <div class="kpi-card">
+            <div class="kpi-label">
+                {html.escape(str(label))}
+            </div>
+
+            <div class="kpi-value">
+                {html.escape(str(value))}
+            </div>
+
+            <div class="kpi-footer">
+                {html.escape(str(footer))}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+
+def render_section(title, subtitle=""):
+
+    st.markdown(
+        f"""
+        <div class="section-title">
+            {html.escape(str(title))}
+        </div>
+
+        <div class="section-subtitle">
+            {html.escape(str(subtitle))}
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+
+def render_status(label, online=True):
+
+    css_class = (
+        "status-online"
+        if online
+        else "status-offline"
+    )
+
+    st.markdown(
+        f"""
+        <span class="{css_class}">
+            {html.escape(str(label))}
+        </span>
+        """,
+        unsafe_allow_html=True
+    )
+
+
+# ==========================================================
+# 4. DATABASE CONFIGURATION
 # ==========================================================
 
 # Required Streamlit Secrets:
@@ -50,7 +431,7 @@ DATABASE_URL = st.secrets["DATABASE_URL"]
 PAGE_SIZE = 1000
 CSV_BATCH_SIZE = 5000
 
-EXCEL_BATCH_SIZE = 100000
+EXCEL_BATCH_SIZE = 10000
 MAX_EXCEL_BATCH_SIZE = 500000
 
 API_CONNECT_TIMEOUT = 20
@@ -67,10 +448,10 @@ PROGRESS_UPDATE_INTERVAL = 2.0
 
 
 @st.cache_resource
-def get_engine():
+def get_engine(database_url):
 
     return create_engine(
-        DATABASE_URL,
+        database_url,
         pool_pre_ping=True,
         pool_recycle=1800,
         pool_size=5,
@@ -82,11 +463,11 @@ def get_engine():
     )
 
 
-engine = get_engine()
+engine = get_engine(DATABASE_URL)
 
 
 # ==========================================================
-# 3. API CONFIGURATION
+# 5. API CONFIGURATION
 # ==========================================================
 
 ORIGIN_URL = (
@@ -127,10 +508,6 @@ CONFIG = {
 
         "response_type": "json"
     },
-
-    # ======================================================
-    # MATERIAL OVERVIEW: EXCEL EXPORT API
-    # ======================================================
 
     "Material Overview": {
 
@@ -192,7 +569,7 @@ CONFIG = {
 
 
 # ==========================================================
-# 4. TOKEN CONFIGURATION
+# 6. TOKEN CONFIGURATION
 # ==========================================================
 
 def get_api_token(config):
@@ -214,7 +591,7 @@ def get_api_token(config):
 
 
 # ==========================================================
-# 5. DATABASE UTILITIES
+# 7. DATABASE UTILITIES
 # ==========================================================
 
 ALLOWED_TABLES = {
@@ -227,6 +604,7 @@ ALLOWED_TABLES = {
 def validate_table_name(table_name):
 
     if table_name not in ALLOWED_TABLES:
+
         raise ValueError(
             f"Invalid database table: {table_name}"
         )
@@ -236,7 +614,11 @@ def validate_table_name(table_name):
 
 def quote_identifier(identifier):
 
-    return '"' + identifier.replace('"', '""') + '"'
+    return (
+        '"'
+        + str(identifier).replace('"', '""')
+        + '"'
+    )
 
 
 def table_exists(table_name):
@@ -255,7 +637,9 @@ def get_table_columns(table_name):
 
     return [
         col["name"]
-        for col in inspect(engine).get_columns(table_name)
+        for col in inspect(engine).get_columns(
+            table_name
+        )
     ]
 
 
@@ -266,13 +650,18 @@ def get_database_size():
     """)
 
     with engine.connect() as conn:
-        size_bytes = conn.execute(query).scalar()
 
-    return float(size_bytes or 0) / (1024 * 1024)
+        size_bytes = conn.execute(
+            query
+        ).scalar()
+
+    return float(
+        size_bytes or 0
+    ) / (1024 * 1024)
 
 
 # ==========================================================
-# 6. INITIALIZE DATABASE
+# 8. INITIALIZE DATABASE
 # ==========================================================
 
 def initialize_database():
@@ -295,7 +684,7 @@ initialize_database()
 
 
 # ==========================================================
-# 7. REFRESH HISTORY
+# 9. REFRESH HISTORY
 # ==========================================================
 
 def get_last_refresh(table_name):
@@ -322,7 +711,7 @@ def get_last_refresh(table_name):
 
 
 # ==========================================================
-# 8. SQL FILTERING
+# 10. SQL FILTERING
 # ==========================================================
 
 def build_sql_filter(
@@ -333,7 +722,9 @@ def build_sql_filter(
 
     validate_table_name(table_name)
 
-    columns = get_table_columns(table_name)
+    columns = get_table_columns(
+        table_name
+    )
 
     conditions = []
     params = {}
@@ -364,10 +755,14 @@ def build_sql_filter(
         if search_conditions:
 
             conditions.append(
-                "(" + " OR ".join(search_conditions) + ")"
+                "("
+                + " OR ".join(search_conditions)
+                + ")"
             )
 
-            params["search"] = f"%{escaped_search}%"
+            params["search"] = (
+                f"%{escaped_search}%"
+            )
 
     if recommendation != "All":
 
@@ -379,24 +774,33 @@ def build_sql_filter(
 
         if rec_cols:
 
-            rec_col = quote_identifier(rec_cols[0])
-
-            conditions.append(
-                f"CAST({rec_col} AS TEXT) = :recommendation"
+            rec_col = quote_identifier(
+                rec_cols[0]
             )
 
-            params["recommendation"] = recommendation
+            conditions.append(
+                f"CAST({rec_col} AS TEXT) "
+                "= :recommendation"
+            )
+
+            params["recommendation"] = (
+                recommendation
+            )
 
     where_clause = ""
 
     if conditions:
-        where_clause = " WHERE " + " AND ".join(conditions)
+
+        where_clause = (
+            " WHERE "
+            + " AND ".join(conditions)
+        )
 
     return where_clause, params
 
 
 # ==========================================================
-# 9. DATABASE RECORD COUNT
+# 11. DATABASE RECORD COUNT
 # ==========================================================
 
 def count_database_records(
@@ -423,13 +827,17 @@ def count_database_records(
     """)
 
     with engine.connect() as conn:
-        result = conn.execute(query, params).scalar()
+
+        result = conn.execute(
+            query,
+            params
+        ).scalar()
 
     return int(result or 0)
 
 
 # ==========================================================
-# 10. SQL PAGINATION
+# 12. SQL PAGINATION
 # ==========================================================
 
 def load_database_page(
@@ -445,10 +853,19 @@ def load_database_page(
     if not table_exists(table_name):
         return pd.DataFrame()
 
-    page_number = max(1, int(page_number))
-    page_size = max(1, min(int(page_size), 5000))
+    page_number = max(
+        1,
+        int(page_number)
+    )
 
-    offset = (page_number - 1) * page_size
+    page_size = max(
+        1,
+        min(int(page_size), 5000)
+    )
+
+    offset = (
+        page_number - 1
+    ) * page_size
 
     where_clause, params = build_sql_filter(
         table_name,
@@ -478,7 +895,7 @@ def load_database_page(
 
 
 # ==========================================================
-# 11. RECOMMENDATION OPTIONS
+# 13. RECOMMENDATION OPTIONS
 # ==========================================================
 
 def get_recommendation_options(table_name):
@@ -488,7 +905,9 @@ def get_recommendation_options(table_name):
     if not table_exists(table_name):
         return ["All"]
 
-    columns = get_table_columns(table_name)
+    columns = get_table_columns(
+        table_name
+    )
 
     rec_cols = [
         col
@@ -499,18 +918,24 @@ def get_recommendation_options(table_name):
     if not rec_cols:
         return ["All"]
 
-    rec_col = quote_identifier(rec_cols[0])
+    rec_col = quote_identifier(
+        rec_cols[0]
+    )
 
     query = text(f"""
         SELECT DISTINCT
-            CAST({rec_col} AS TEXT) AS recommendation
+            CAST({rec_col} AS TEXT)
+            AS recommendation
         FROM {quote_identifier(table_name)}
         WHERE {rec_col} IS NOT NULL
         ORDER BY recommendation
     """)
 
     with engine.connect() as conn:
-        rows = conn.execute(query).fetchall()
+
+        rows = conn.execute(
+            query
+        ).fetchall()
 
     return ["All"] + [
         row[0]
@@ -520,7 +945,7 @@ def get_recommendation_options(table_name):
 
 
 # ==========================================================
-# 12. API SESSION AND AUTHENTICATION
+# 14. API SESSION AND AUTHENTICATION
 # ==========================================================
 
 def build_headers(token, origin):
@@ -528,14 +953,20 @@ def build_headers(token, origin):
     origin = origin.strip().rstrip("/")
 
     return {
-        "Authorization": f"Bearer {token.strip()}",
-        "Accept": "application/json, text/plain, */*",
+        "Authorization": (
+            f"Bearer {token.strip()}"
+        ),
+        "Accept": (
+            "application/json, text/plain, */*"
+        ),
         "Content-Type": "application/json",
         "Origin": origin,
         "Referer": f"{origin}/",
         "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Mozilla/5.0 "
+            "(Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 "
+            "(KHTML, like Gecko) "
             "Chrome/131.0.0.0 Safari/537.36"
         )
     }
@@ -560,14 +991,21 @@ def create_api_session():
         pool_maxsize=5
     )
 
-    session.mount("https://", adapter)
-    session.mount("http://", adapter)
+    session.mount(
+        "https://",
+        adapter
+    )
+
+    session.mount(
+        "http://",
+        adapter
+    )
 
     return session
 
 
 # ==========================================================
-# 13. API RESPONSE PARSER
+# 15. API RESPONSE PARSER
 # ==========================================================
 
 def extract_api_items(data):
@@ -602,7 +1040,9 @@ def extract_api_items(data):
                     "data"
                 ]:
 
-                    nested = value.get(nested_key)
+                    nested = value.get(
+                        nested_key
+                    )
 
                     if isinstance(nested, list):
                         return nested
@@ -650,14 +1090,17 @@ def extract_api_total(data):
             if isinstance(value, (int, float)):
                 return int(value)
 
-            if isinstance(value, str) and value.isdigit():
+            if (
+                isinstance(value, str)
+                and value.isdigit()
+            ):
                 return int(value)
 
     return None
 
 
 # ==========================================================
-# 14. NORMALIZE JSON API RECORDS
+# 16. NORMALIZE JSON API RECORDS
 # ==========================================================
 
 def normalize_api_batch(items):
@@ -689,7 +1132,7 @@ def normalize_api_batch(items):
 
 
 # ==========================================================
-# 15. FAST POSTGRESQL COPY
+# 17. FAST POSTGRESQL COPY
 # ==========================================================
 
 def fast_copy_rows(
@@ -699,17 +1142,6 @@ def fast_copy_rows(
     rows
 ):
 
-    """
-    Fast PostgreSQL COPY.
-
-    Uses the existing cursor and transaction.
-
-    No commit is performed here.
-
-    This avoids opening a new database connection
-    for every Excel batch.
-    """
-
     if not rows:
         return 0
 
@@ -718,16 +1150,16 @@ def fast_copy_rows(
         for col in columns
     )
 
-    copy_sql = (
-        f"COPY {quote_identifier(table_name)} "
-        f"({quoted_columns}) FROM STDIN"
-    )
-
-    # ------------------------------------------------------
+    # ======================================================
     # PSYCOPG 3
-    # ------------------------------------------------------
+    # ======================================================
 
     if hasattr(cursor, "copy"):
+
+        copy_sql = (
+            f"COPY {quote_identifier(table_name)} "
+            f"({quoted_columns}) FROM STDIN"
+        )
 
         with cursor.copy(copy_sql) as copy:
 
@@ -735,16 +1167,18 @@ def fast_copy_rows(
 
                 copy.write_row(
                     tuple(
-                        None if value is None else str(value)
+                        None
+                        if value is None
+                        else str(value)
                         for value in row
                     )
                 )
 
         return len(rows)
 
-    # ------------------------------------------------------
+    # ======================================================
     # PSYCOPG2
-    # ------------------------------------------------------
+    # ======================================================
 
     if hasattr(cursor, "copy_expert"):
 
@@ -756,7 +1190,19 @@ def fast_copy_rows(
             lineterminator="\n"
         )
 
-        writer.writerows(rows)
+        # PostgreSQL CSV NULL marker:
+        # unquoted \N represents SQL NULL.
+        # Actual string values are quoted to
+        # distinguish them from NULL.
+
+        for row in rows:
+
+            writer.writerow([
+                r"\N"
+                if value is None
+                else str(value)
+                for value in row
+            ])
 
         buffer.seek(0)
 
@@ -764,7 +1210,7 @@ def fast_copy_rows(
             f"COPY {quote_identifier(table_name)} "
             f"({quoted_columns}) "
             "FROM STDIN WITH "
-            "(FORMAT CSV, NULL '')"
+            "(FORMAT CSV, NULL '\\N')"
         )
 
         cursor.copy_expert(
@@ -783,7 +1229,7 @@ def fast_copy_rows(
 
 
 # ==========================================================
-# 16. DATAFRAME COPY WRAPPER
+# 18. DATAFRAME COPY WRAPPER
 # ==========================================================
 
 def copy_dataframe_to_postgresql(
@@ -794,13 +1240,12 @@ def copy_dataframe_to_postgresql(
     if df.empty:
         return
 
-    rows = [
-        tuple(row)
-        for row in df.itertuples(
+    rows = list(
+        df.itertuples(
             index=False,
             name=None
         )
-    ]
+    )
 
     raw_connection = engine.raw_connection()
 
@@ -820,6 +1265,7 @@ def copy_dataframe_to_postgresql(
             raw_connection.commit()
 
         finally:
+
             cursor.close()
 
     except Exception:
@@ -833,7 +1279,7 @@ def copy_dataframe_to_postgresql(
 
 
 # ==========================================================
-# 17. STAGING TABLE UTILITIES
+# 19. STAGING TABLE UTILITIES
 # ==========================================================
 
 def create_staging_table(
@@ -842,11 +1288,13 @@ def create_staging_table(
 ):
 
     if not columns:
+
         raise ValueError(
             "Cannot create table without columns."
         )
 
     if "_scef_row_id" in columns:
+
         raise ValueError(
             "Reserved column name conflict."
         )
@@ -907,7 +1355,9 @@ def replace_database_table(
                     hashtext(:table_name)
                 )
             """),
-            {"table_name": table_name}
+            {
+                "table_name": table_name
+            }
         )
 
         conn.execute(text(f"""
@@ -970,7 +1420,7 @@ def cleanup_staging_table(staging_table):
 
 
 # ==========================================================
-# 18. JSON API REQUEST
+# 20. JSON API REQUEST
 # ==========================================================
 
 def fetch_api_page(
@@ -985,7 +1435,9 @@ def fetch_api_page(
     status_placeholder
 ):
 
-    current_count = int(requested_count)
+    current_count = int(
+        requested_count
+    )
 
     min_batch_size = min(
         current_count,
@@ -1041,7 +1493,13 @@ def fetch_api_page(
                 raise
 
             if status_code not in (
-                408, 413, 429, 500, 502, 503, 504
+                408,
+                413,
+                429,
+                500,
+                502,
+                503,
+                504
             ):
                 raise
 
@@ -1062,7 +1520,8 @@ def fetch_api_page(
                 "API request failed after "
                 f"{MAX_API_RETRIES} retries. "
                 f"Offset: {offset}. "
-                f"Last error: {type(last_error).__name__}"
+                f"Last error: "
+                f"{type(last_error).__name__}"
             ) from last_error
 
         if current_count > min_batch_size:
@@ -1075,16 +1534,20 @@ def fetch_api_page(
         status_placeholder.warning(
             f"Retrying offset {offset:,} "
             f"with {current_count:,} records. "
-            f"Attempt {retry_number}/{MAX_API_RETRIES}."
+            f"Attempt "
+            f"{retry_number}/{MAX_API_RETRIES}."
         )
 
         time.sleep(
-            min(2 ** retry_number, 8)
+            min(
+                2 ** retry_number,
+                8
+            )
         )
 
 
 # ==========================================================
-# 19. JSON API EXTRACTION
+# 21. JSON API EXTRACTION
 # ==========================================================
 
 def fetch_and_save_to_postgresql(
@@ -1129,7 +1592,10 @@ def fetch_and_save_to_postgresql(
 
             while True:
 
-                if page_limit > 0 and pages >= page_limit:
+                if (
+                    page_limit > 0
+                    and pages >= page_limit
+                ):
                     break
 
                 status.info(
@@ -1154,12 +1620,18 @@ def fetch_and_save_to_postgresql(
                     status_placeholder=status
                 )
 
-                current_batch_size = actual_request_size
+                current_batch_size = (
+                    actual_request_size
+                )
 
                 if reported_total is not None:
-                    api_total_records = reported_total
+
+                    api_total_records = (
+                        reported_total
+                    )
 
                 if not items:
+
                     extraction_complete = True
                     break
 
@@ -1167,14 +1639,16 @@ def fetch_and_save_to_postgresql(
                     isinstance(item, dict)
                     for item in items
                 ):
+
                     raise ValueError(
                         "API returned invalid records."
                     )
 
                 if len(items) > actual_request_size:
+
                     raise ValueError(
-                        "API returned more records than "
-                        "the requested page size."
+                        "API returned more records "
+                        "than the requested page size."
                     )
 
                 page_signature = hashlib.sha256(
@@ -1188,19 +1662,28 @@ def fetch_and_save_to_postgresql(
 
                 if (
                     previous_page_signature is not None
-                    and page_signature == previous_page_signature
+                    and page_signature
+                    == previous_page_signature
                 ):
+
                     raise ValueError(
-                        "API returned an identical consecutive page."
+                        "API returned an identical "
+                        "consecutive page."
                     )
 
-                previous_page_signature = page_signature
+                previous_page_signature = (
+                    page_signature
+                )
 
-                batch_df = normalize_api_batch(items)
+                batch_df = normalize_api_batch(
+                    items
+                )
 
                 if not staging_created:
 
-                    all_columns = list(batch_df.columns)
+                    all_columns = list(
+                        batch_df.columns
+                    )
 
                     create_staging_table(
                         staging_table,
@@ -1222,7 +1705,9 @@ def fetch_and_save_to_postgresql(
                         new_columns
                     )
 
-                    all_columns.extend(new_columns)
+                    all_columns.extend(
+                        new_columns
+                    )
 
                 batch_df = batch_df.reindex(
                     columns=all_columns
@@ -1233,7 +1718,9 @@ def fetch_and_save_to_postgresql(
                     staging_table
                 )
 
-                batch_count = len(batch_df)
+                batch_count = len(
+                    batch_df
+                )
 
                 total_records += batch_count
                 pages += 1
@@ -1253,8 +1740,10 @@ def fetch_and_save_to_postgresql(
                 if api_total_records is not None:
 
                     if total_records > api_total_records:
+
                         raise ValueError(
-                            "API returned more records than reported."
+                            "API returned more records "
+                            "than reported."
                         )
 
                     progress_value = min(
@@ -1279,24 +1768,31 @@ def fetch_and_save_to_postgresql(
                         0.99
                     )
 
-                progress.progress(progress_value)
+                progress.progress(
+                    progress_value
+                )
 
                 if (
                     api_total_records is not None
-                    and total_records >= api_total_records
+                    and total_records
+                    >= api_total_records
                 ):
+
                     extraction_complete = True
                     break
 
                 if delay > 0:
+
                     time.sleep(delay)
 
         if total_records == 0:
+
             raise ValueError(
                 "API returned zero records."
             )
 
         if not extraction_complete:
+
             raise ValueError(
                 "Extraction incomplete. "
                 "Set Max Pages to 0."
@@ -1316,13 +1812,16 @@ def fetch_and_save_to_postgresql(
     except Exception:
 
         if staging_created:
-            cleanup_staging_table(staging_table)
+
+            cleanup_staging_table(
+                staging_table
+            )
 
         raise
 
 
 # ==========================================================
-# 20. MATERIAL OVERVIEW EXPORT PAYLOAD
+# 22. MATERIAL OVERVIEW EXPORT PAYLOAD
 # ==========================================================
 
 def build_material_export_payload():
@@ -1389,7 +1888,9 @@ def build_material_export_payload():
             "selected": selected,
             "currentlyShown": 100,
             "label": name,
-            "isPredefined": name in predefined_filters,
+            "isPredefined": (
+                name in predefined_filters
+            ),
             "selectedNot": [],
             "values": None,
             "filtered": None
@@ -1434,7 +1935,7 @@ def build_material_export_payload():
 
 
 # ==========================================================
-# 21. DOWNLOAD MATERIAL EXCEL
+# 23. DOWNLOAD MATERIAL EXCEL
 # ==========================================================
 
 def download_material_excel(
@@ -1474,13 +1975,16 @@ def download_material_excel(
                 try:
 
                     status_placeholder.info(
-                        "Downloading SCEF Material Overview..."
+                        "Downloading SCEF "
+                        "Material Overview..."
                     )
 
                     with session.post(
                         url,
                         headers=request_headers,
-                        params={"country": country},
+                        params={
+                            "country": country
+                        },
                         json=payload,
                         timeout=(
                             API_CONNECT_TIMEOUT,
@@ -1502,33 +2006,49 @@ def download_material_excel(
                             "json" in content_type
                             or "text/html" in content_type
                         ):
+
                             raise ValueError(
-                                "SCEF did not return an Excel file."
+                                "SCEF did not return "
+                                "an Excel file."
                             )
 
                         downloaded_bytes = 0
 
-                        with open(temp_path, "wb") as file:
+                        with open(
+                            temp_path,
+                            "wb"
+                        ) as file:
 
-                            for chunk in response.iter_content(
-                                chunk_size=1024 * 1024
+                            for chunk in (
+                                response.iter_content(
+                                    chunk_size=1024 * 1024
+                                )
                             ):
 
                                 if chunk:
 
                                     file.write(chunk)
 
-                                    downloaded_bytes += len(chunk)
+                                    downloaded_bytes += (
+                                        len(chunk)
+                                    )
 
                     if downloaded_bytes == 0:
+
                         raise ValueError(
-                            "Downloaded Excel file is empty."
+                            "Downloaded Excel file "
+                            "is empty."
                         )
 
-                    with open(temp_path, "rb") as file:
+                    with open(
+                        temp_path,
+                        "rb"
+                    ) as file:
+
                         signature = file.read(4)
 
                     if signature != b"PK\x03\x04":
+
                         raise ValueError(
                             "Invalid XLSX response."
                         )
@@ -1552,7 +2072,12 @@ def download_material_excel(
                         raise
 
                     if status_code not in (
-                        408, 429, 500, 502, 503, 504
+                        408,
+                        429,
+                        500,
+                        502,
+                        503,
+                        504
                     ):
                         raise
 
@@ -1568,19 +2093,23 @@ def download_material_excel(
                         raise
 
                 time.sleep(
-                    min(2 ** attempt, 8)
+                    min(
+                        2 ** attempt,
+                        8
+                    )
                 )
 
     except Exception:
 
         if os.path.exists(temp_path):
+
             os.remove(temp_path)
 
         raise
 
 
 # ==========================================================
-# 22. FAST EXCEL TO POSTGRESQL IMPORT
+# 24. FAST EXCEL TO POSTGRESQL IMPORT
 # ==========================================================
 
 def import_material_excel_fast(
@@ -1588,19 +2117,6 @@ def import_material_excel_fast(
     table_name,
     batch_size=10000
 ):
-
-    """
-    Optimized Excel import:
-
-    - openpyxl read_only=True
-    - No pandas DataFrame conversion
-    - Direct PostgreSQL COPY
-    - Reusable database connection
-    - 10,000-row batches
-    - Single import transaction
-    - Reduced Streamlit UI updates
-    - Atomic table replacement
-    """
 
     validate_table_name(table_name)
 
@@ -1635,8 +2151,10 @@ def import_material_excel_fast(
         )
 
         if not workbook.sheetnames:
+
             raise ValueError(
-                "Excel workbook contains no worksheets."
+                "Excel workbook contains "
+                "no worksheets."
             )
 
         worksheet = workbook.worksheets[0]
@@ -1651,18 +2169,21 @@ def import_material_excel_fast(
         )
 
         if header_row is None:
+
             raise ValueError(
                 "Excel workbook is empty."
             )
 
-        # --------------------------------------------------
+        # ==================================================
         # NORMALIZE COLUMN NAMES
-        # --------------------------------------------------
+        # ==================================================
 
         columns = []
         used_names = set()
 
-        for index, value in enumerate(header_row):
+        for index, value in enumerate(
+            header_row
+        ):
 
             column_name = (
                 str(value).strip()
@@ -1671,12 +2192,16 @@ def import_material_excel_fast(
             )
 
             if not column_name:
+
                 column_name = (
                     f"Unnamed_Column_{index + 1}"
                 )
 
             if column_name == "_scef_row_id":
-                column_name = "source_scef_row_id"
+
+                column_name = (
+                    "source_scef_row_id"
+                )
 
             original_name = column_name
             suffix = 2
@@ -1692,9 +2217,9 @@ def import_material_excel_fast(
             used_names.add(column_name)
             columns.append(column_name)
 
-        # --------------------------------------------------
+        # ==================================================
         # CREATE STAGING TABLE
-        # --------------------------------------------------
+        # ==================================================
 
         create_staging_table(
             staging_table,
@@ -1703,15 +2228,13 @@ def import_material_excel_fast(
 
         staging_created = True
 
-        # --------------------------------------------------
+        # ==================================================
         # OPEN ONE DATABASE CONNECTION
-        # --------------------------------------------------
+        # ==================================================
 
         raw_connection = engine.raw_connection()
-        cursor = raw_connection.cursor()
 
-        # PostgreSQL settings for the import transaction.
-        # LOCAL settings apply only until commit/rollback.
+        cursor = raw_connection.cursor()
 
         cursor.execute(
             "SET LOCAL synchronous_commit = OFF"
@@ -1725,13 +2248,13 @@ def import_material_excel_fast(
         )
 
         status.info(
-            "Importing Material Overview into "
-            "PostgreSQL using optimized COPY..."
+            "Importing Material Overview "
+            "into PostgreSQL..."
         )
 
-        # --------------------------------------------------
+        # ==================================================
         # STREAM EXCEL ROWS
-        # --------------------------------------------------
+        # ==================================================
 
         for row in rows_iterator:
 
@@ -1752,13 +2275,19 @@ def import_material_excel_fast(
 
                     normalized_row.append(None)
 
-                elif isinstance(value, datetime):
+                elif isinstance(
+                    value,
+                    (datetime, date)
+                ):
 
                     normalized_row.append(
                         value.isoformat()
                     )
 
-                elif isinstance(value, (dict, list)):
+                elif isinstance(
+                    value,
+                    (dict, list)
+                ):
 
                     normalized_row.append(
                         json.dumps(
@@ -1778,7 +2307,8 @@ def import_material_excel_fast(
 
                 normalized_row.extend(
                     [None] * (
-                        len(columns) - len(normalized_row)
+                        len(columns)
+                        - len(normalized_row)
                     )
                 )
 
@@ -1786,9 +2316,9 @@ def import_material_excel_fast(
                 tuple(normalized_row)
             )
 
-            # ----------------------------------------------
+            # ==============================================
             # COPY BATCH
-            # ----------------------------------------------
+            # ==============================================
 
             if len(batch_rows) >= batch_size:
 
@@ -1804,14 +2334,17 @@ def import_material_excel_fast(
 
                 batch_rows.clear()
 
-                current_time = time.monotonic()
+                current_time = (
+                    time.monotonic()
+                )
 
-                # ------------------------------------------
+                # ==========================================
                 # THROTTLED UI UPDATES
-                # ------------------------------------------
+                # ==========================================
 
                 if (
-                    current_time - last_ui_update
+                    current_time
+                    - last_ui_update
                     >= PROGRESS_UPDATE_INTERVAL
                 ):
 
@@ -1841,7 +2374,7 @@ def import_material_excel_fast(
                         )
 
                         col3.metric(
-                            "Import Batch Size",
+                            "Batch Size",
                             f"{batch_size:,}"
                         )
 
@@ -1860,15 +2393,17 @@ def import_material_excel_fast(
                     )
 
                     status.info(
-                        f"{total_records:,} records imported | "
+                        f"{total_records:,} records | "
                         f"{elapsed:,.1f} seconds"
                     )
 
-                    last_ui_update = current_time
+                    last_ui_update = (
+                        current_time
+                    )
 
-        # --------------------------------------------------
+        # ==================================================
         # INSERT FINAL BATCH
-        # --------------------------------------------------
+        # ==================================================
 
         if batch_rows:
 
@@ -1885,13 +2420,14 @@ def import_material_excel_fast(
             batch_rows.clear()
 
         if total_records == 0:
+
             raise ValueError(
                 "Excel contains no material records."
             )
 
-        # --------------------------------------------------
+        # ==================================================
         # VALIDATE ROW COUNT
-        # --------------------------------------------------
+        # ==================================================
 
         cursor.execute(
             f"""
@@ -1908,9 +2444,9 @@ def import_material_excel_fast(
                 "PostgreSQL record count mismatch."
             )
 
-        # --------------------------------------------------
+        # ==================================================
         # COMMIT IMPORT
-        # --------------------------------------------------
+        # ==================================================
 
         raw_connection.commit()
 
@@ -1920,9 +2456,9 @@ def import_material_excel_fast(
         raw_connection.close()
         raw_connection = None
 
-        # --------------------------------------------------
+        # ==================================================
         # ATOMIC TABLE REPLACEMENT
-        # --------------------------------------------------
+        # ==================================================
 
         replace_database_table(
             staging_table=staging_table,
@@ -1944,7 +2480,9 @@ def import_material_excel_fast(
 
         with metrics_placeholder.container():
 
-            col1, col2, col3, col4 = st.columns(4)
+            col1, col2, col3, col4 = (
+                st.columns(4)
+            )
 
             col1.metric(
                 "Records Imported",
@@ -1957,7 +2495,7 @@ def import_material_excel_fast(
             )
 
             col3.metric(
-                "Import Batch Size",
+                "Batch Size",
                 f"{batch_size:,}"
             )
 
@@ -1979,7 +2517,9 @@ def import_material_excel_fast(
         if raw_connection is not None:
 
             try:
+
                 raw_connection.rollback()
+
             except Exception:
                 pass
 
@@ -1994,17 +2534,20 @@ def import_material_excel_fast(
     finally:
 
         if cursor is not None:
+
             cursor.close()
 
         if raw_connection is not None:
+
             raw_connection.close()
 
         if workbook is not None:
+
             workbook.close()
 
 
 # ==========================================================
-# 23. MATERIAL OVERVIEW REFRESH WORKFLOW
+# 25. MATERIAL OVERVIEW REFRESH WORKFLOW
 # ==========================================================
 
 def refresh_material_overview(
@@ -2042,11 +2585,12 @@ def refresh_material_overview(
             excel_path
             and os.path.exists(excel_path)
         ):
+
             os.remove(excel_path)
 
 
 # ==========================================================
-# 24. CSV EXPORT
+# 26. CSV EXPORT
 # ==========================================================
 
 def export_database_to_csv(
@@ -2096,7 +2640,9 @@ def export_database_to_csv(
 
             writer = csv.writer(temp_file)
 
-            writer.writerow(result.keys())
+            writer.writerow(
+                result.keys()
+            )
 
             while True:
 
@@ -2118,36 +2664,48 @@ def export_database_to_csv(
         temp_file.close()
 
         if os.path.exists(temp_path):
+
             os.remove(temp_path)
 
         raise
 
 
 # ==========================================================
-# 25. NAVIGATION
+# 27. APPLICATION HEADER
+# ==========================================================
+
+st.markdown(
+    """
+    <div class="scef-header">
+        <h1>◈ SCEF Data Intelligence</h1>
+        <p>
+            Enterprise Data Management & Analytics Platform
+        </p>
+    </div>
+    """,
+    unsafe_allow_html=True
+)
+
+
+# ==========================================================
+# 28. NAVIGATION
 # ==========================================================
 
 active_tab = st.segmented_control(
-    "Navigation Tabs",
+    "Workspace",
     [
         "Tracking WO",
         "Material Overview",
         "MRP Review"
     ],
-    default="Tracking WO"
+    default="Tracking WO",
+    label_visibility="collapsed"
 )
 
 if active_tab is None:
     active_tab = "Tracking WO"
 
 cfg = CONFIG[active_tab]
-
-st.header(cfg["title"])
-
-
-# ==========================================================
-# 26. ACTIVE API CONFIGURATION
-# ==========================================================
 
 api_url = cfg["endpoint"]
 origin_url = ORIGIN_URL
@@ -2162,44 +2720,115 @@ is_excel_export = (
 
 
 # ==========================================================
-# 27. SIDEBAR
+# 29. DATABASE STATUS
+# ==========================================================
+
+database_size = get_database_size()
+
+has_records = table_exists(table_name)
+
+total_records = (
+    count_database_records(table_name)
+    if has_records
+    else 0
+)
+
+last_refresh = (
+    get_last_refresh(table_name)
+    if has_records
+    else None
+)
+
+
+# ==========================================================
+# 30. WORKSPACE TITLE
+# ==========================================================
+
+title_col, status_col = st.columns(
+    [4, 1],
+    vertical_alignment="center"
+)
+
+with title_col:
+
+    st.markdown(
+        f"## {cfg['title']}"
+    )
+
+    st.caption(
+        "Centralized extraction, monitoring "
+        "and database management"
+    )
+
+with status_col:
+
+    render_status(
+        "API CONFIGURED"
+        if auth_token
+        else "TOKEN REQUIRED",
+        bool(auth_token)
+    )
+
+
+# ==========================================================
+# 31. SIDEBAR CONTROL CENTER
 # ==========================================================
 
 with st.sidebar:
 
-    st.header("Refresh Data")
+    st.markdown("## ◈ SCEF Platform")
 
-    st.subheader("API Authentication")
+    st.caption(
+        "Enterprise Control Center"
+    )
+
+    st.divider()
+
+    st.markdown("### System Status")
+
+    render_status(
+        "POSTGRESQL CONNECTED",
+        True
+    )
+
+    st.metric(
+        "Database Storage",
+        f"{database_size:.2f} MB"
+    )
+
+    st.divider()
+
+    st.markdown("### API Authentication")
 
     if auth_token:
 
-        st.success("Bearer Token Configured")
+        st.success(
+            "Bearer token configured"
+        )
 
     else:
 
-        st.error("Bearer Token Not Configured")
+        st.warning(
+            "Bearer token unavailable"
+        )
 
         st.caption(
-            f"Configure {cfg['token_secret']} "
-            "in Streamlit Secrets."
+            f"Required secret: "
+            f"{cfg['token_secret']}"
         )
 
     st.divider()
 
+    st.markdown("### Extraction Settings")
+
     if is_excel_export:
 
         st.info(
-            "Material Overview uses the SCEF "
-            "Excel export API."
-        )
-
-        st.caption(
-            "POST request | XLSX response | "
-            "PostgreSQL COPY import"
+            "Excel Export API"
         )
 
         batch_size = st.number_input(
-            "Excel Import Batch Size",
+            "Import Batch Size",
             min_value=1000,
             max_value=cfg["max_batch_size"],
             value=cfg["default_batch_size"],
@@ -2208,7 +2837,7 @@ with st.sidebar:
         )
 
         st.caption(
-            "Recommended: 10,000 records per batch."
+            "Recommended: 10,000 rows per batch."
         )
 
         apply_filter = False
@@ -2217,10 +2846,12 @@ with st.sidebar:
 
     else:
 
-        apply_filter = st.checkbox(
+        apply_filter = st.toggle(
             "Apply Default Filter",
             value=False,
-            disabled=cfg["default_filter"] is None,
+            disabled=(
+                cfg["default_filter"] is None
+            ),
             key=f"filter_{active_tab}"
         )
 
@@ -2234,16 +2865,19 @@ with st.sidebar:
         )
 
         max_pages = st.number_input(
-            "Max Pages (0 = All)",
+            "Maximum Pages",
             min_value=0,
             max_value=100000,
             value=0,
             step=1,
-            key=f"pages_{active_tab}"
+            key=f"pages_{active_tab}",
+            help=(
+                "0 extracts all available pages."
+            )
         )
 
         delay_sec = st.slider(
-            "Delay Between Calls (sec)",
+            "API Delay (seconds)",
             min_value=0.0,
             max_value=3.0,
             value=0.2,
@@ -2251,35 +2885,24 @@ with st.sidebar:
             key=f"delay_{active_tab}"
         )
 
+    st.divider()
+
     refresh_data = st.button(
-        cfg["button"],
+        "↻ Refresh Dataset",
         type="primary",
         use_container_width=True,
         disabled=not bool(auth_token),
         key=f"refresh_{active_tab}"
     )
 
-    st.divider()
-
-    st.subheader("Database Information")
-
-    st.metric(
-        "Database Size",
-        f"{get_database_size():.2f} MB"
-    )
-
     st.caption(
-        "Database: Shared PostgreSQL"
-    )
-
-    st.caption(
-        "Saved records remain available "
-        "without a SCEF Bearer Token."
+        "Existing PostgreSQL records remain "
+        "available between sessions."
     )
 
 
 # ==========================================================
-# 28. REFRESH DATABASE
+# 32. DATA REFRESH WORKFLOW
 # ==========================================================
 
 if refresh_data:
@@ -2291,9 +2914,10 @@ if refresh_data:
 
     try:
 
-        with st.spinner(
-            "Extracting SCEF records..."
-        ):
+        with st.status(
+            "Refreshing SCEF dataset...",
+            expanded=True
+        ) as refresh_status:
 
             if is_excel_export:
 
@@ -2329,10 +2953,21 @@ if refresh_data:
                     table_name=table_name
                 )
 
+            refresh_status.update(
+                label=(
+                    f"Refresh completed: "
+                    f"{total_saved:,} records"
+                ),
+                state="complete",
+                expanded=False
+            )
+
         st.success(
-            f"{total_saved:,} records successfully "
-            "saved to PostgreSQL."
+            f"{total_saved:,} records "
+            "saved successfully."
         )
+
+        st.rerun()
 
     except requests.exceptions.HTTPError as error:
 
@@ -2346,33 +2981,35 @@ if refresh_data:
 
             st.error(
                 "Authentication failed. "
-                "Check the Bearer Token."
+                "Verify the SCEF Bearer Token."
             )
 
         else:
 
             st.error(
-                f"API request failed. "
-                f"HTTP status: {status_code}"
+                f"API request failed: "
+                f"HTTP {status_code}"
             )
 
         st.info(
-            "Previously saved records were preserved."
+            "Previously saved records "
+            "remain available."
         )
 
     except Exception as error:
 
         st.error(
-            f"Extraction failed: {error}"
+            f"Refresh failed: {error}"
         )
 
         st.info(
-            "Previously saved records were preserved."
+            "Previously saved records "
+            "remain available."
         )
 
 
 # ==========================================================
-# 29. DATABASE OVERVIEW
+# 33. DATASET OVERVIEW
 # ==========================================================
 
 if table_exists(table_name):
@@ -2381,59 +3018,118 @@ if table_exists(table_name):
         table_name
     )
 
-    st.success(
-        f"{total_records:,} records available "
-        "in PostgreSQL."
+    columns = get_table_columns(
+        table_name
     )
 
     last_refresh = get_last_refresh(
         table_name
     )
 
-    if last_refresh:
+    render_section(
+        "Executive Overview",
+        "Live metrics from the PostgreSQL database"
+    )
 
-        st.caption(
-            "Last successful refresh (UTC): "
-            f"{last_refresh[0]}"
+    kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+
+    with kpi1:
+
+        render_kpi(
+            "Total Records",
+            f"{total_records:,}",
+            "Stored in PostgreSQL"
         )
 
-    # ======================================================
-    # 30. SEARCH AND FILTER
-    # ======================================================
+    with kpi2:
 
-    st.subheader("Search Database")
-
-    col_search, col_filter = st.columns([3, 1])
-
-    with col_search:
-
-        search_term = st.text_input(
-            "Search All Columns",
-            placeholder=(
-                "WO number, material, description, "
-                "plant, planned order..."
-            ),
-            key=f"search_{active_tab}"
+        render_kpi(
+            "Data Columns",
+            len([
+                c for c in columns
+                if c != "_scef_row_id"
+            ]),
+            "Available attributes"
         )
 
-    recommendation = "All"
+    with kpi3:
 
-    with col_filter:
+        render_kpi(
+            "Database Storage",
+            f"{get_database_size():.2f} MB",
+            "Total PostgreSQL size"
+        )
 
-        if active_tab == "MRP Review":
+    with kpi4:
 
-            options = get_recommendation_options(
-                table_name
+        refresh_label = (
+            last_refresh[0].strftime(
+                "%d %b %Y"
             )
+            if last_refresh
+            else "Not available"
+        )
 
-            recommendation = st.selectbox(
-                "Recommendation",
-                options,
-                key=f"recommendation_{active_tab}"
-            )
+        render_kpi(
+            "Last Refresh",
+            refresh_label,
+            "Last successful extraction"
+        )
+
+    st.write("")
 
     # ======================================================
-    # 31. FILTERED RECORD COUNT
+    # 34. SEARCH AND FILTER PANEL
+    # ======================================================
+
+    with st.container(border=True):
+
+        render_section(
+            "Search & Filter",
+            "Explore records using database-side filtering"
+        )
+
+        col_search, col_filter = st.columns(
+            [3, 1]
+        )
+
+        with col_search:
+
+            search_term = st.text_input(
+                "Search Records",
+                placeholder=(
+                    "Search WO, material, plant, "
+                    "description or other fields..."
+                ),
+                key=f"search_{active_tab}"
+            )
+
+        recommendation = "All"
+
+        with col_filter:
+
+            if active_tab == "MRP Review":
+
+                recommendation = st.selectbox(
+                    "Recommendation",
+                    get_recommendation_options(
+                        table_name
+                    ),
+                    key=(
+                        f"recommendation_{active_tab}"
+                    )
+                )
+
+            else:
+
+                st.selectbox(
+                    "Dataset",
+                    [active_tab],
+                    disabled=True
+                )
+
+    # ======================================================
+    # 35. FILTERED METRICS
     # ======================================================
 
     filtered_count = count_database_records(
@@ -2442,214 +3138,272 @@ if table_exists(table_name):
         recommendation
     )
 
-    columns = get_table_columns(
-        table_name
+    st.write("")
+
+    metric1, metric2, metric3 = st.columns(3)
+
+    metric1.metric(
+        "Matching Records",
+        f"{filtered_count:,}"
     )
 
-    # ======================================================
-    # 32. KPI METRICS
-    # ======================================================
-
-    col1, col2, col3 = st.columns(3)
-
-    col1.metric(
+    metric2.metric(
         "Total Records",
         f"{total_records:,}"
     )
 
-    col2.metric(
-        "Filtered Records",
-        f"{filtered_count:,}"
+    match_rate = (
+        filtered_count / total_records * 100
+        if total_records
+        else 0
     )
 
-    col3.metric(
-        "Total Columns",
-        len(columns) - (
-            1 if "_scef_row_id" in columns else 0
+    metric3.metric(
+        "Matching Rate",
+        f"{match_rate:.1f}%"
+    )
+
+    # ======================================================
+    # 36. DATA EXPLORER
+    # ======================================================
+
+    st.write("")
+
+    with st.container(border=True):
+
+        render_section(
+            "Data Explorer",
+            "Browse the selected dataset"
         )
-    )
 
-    st.divider()
-
-    # ======================================================
-    # 33. DATABASE PAGINATION
-    # ======================================================
-
-    st.subheader("Database Records")
-
-    total_pages = max(
-        1,
-        math.ceil(filtered_count / PAGE_SIZE)
-    )
-
-    page_key = f"page_{active_tab}"
-    filter_key = f"last_filter_{active_tab}"
-
-    current_filter = (
-        search_term,
-        recommendation
-    )
-
-    if (
-        st.session_state.get(filter_key)
-        != current_filter
-    ):
-
-        st.session_state[filter_key] = current_filter
-        st.session_state[page_key] = 1
-
-    if page_key not in st.session_state:
-        st.session_state[page_key] = 1
-
-    if st.session_state[page_key] > total_pages:
-        st.session_state[page_key] = total_pages
-
-    page_number = st.number_input(
-        "Page Number",
-        min_value=1,
-        max_value=total_pages,
-        step=1,
-        key=page_key
-    )
-
-    page_df = load_database_page(
-        table_name=table_name,
-        page_number=page_number,
-        page_size=PAGE_SIZE,
-        search_term=search_term,
-        recommendation=recommendation
-    )
-
-    page_df = page_df.drop(
-        columns=["_scef_row_id"],
-        errors="ignore"
-    )
-
-    st.caption(
-        f"Page {page_number:,} of {total_pages:,} | "
-        f"{filtered_count:,} matching records"
-    )
-
-    st.dataframe(
-        page_df,
-        use_container_width=True,
-        height=650,
-        hide_index=True
-    )
-
-    # ======================================================
-    # 34. CSV EXPORT
-    # ======================================================
-
-    st.divider()
-
-    st.subheader(
-        "Export Database Records"
-    )
-
-    export_key = (
-        f"export_path_{active_tab}"
-    )
-
-    if st.button(
-        "Prepare Filtered CSV",
-        key=f"prepare_csv_{active_tab}"
-    ):
-
-        try:
-
-            with st.spinner(
-                "Preparing CSV export..."
-            ):
-
-                csv_path = export_database_to_csv(
-                    table_name=table_name,
-                    search_term=search_term,
-                    recommendation=recommendation
-                )
-
-                old_path = st.session_state.get(
-                    export_key
-                )
-
-                if (
-                    old_path
-                    and old_path != csv_path
-                    and os.path.exists(old_path)
-                ):
-                    os.remove(old_path)
-
-                st.session_state[export_key] = csv_path
-
-                st.session_state[
-                    f"export_filter_{active_tab}"
-                ] = (
-                    search_term,
-                    recommendation
-                )
-
-            st.success(
-                "CSV export prepared successfully."
+        total_pages = max(
+            1,
+            math.ceil(
+                filtered_count / PAGE_SIZE
             )
+        )
 
-        except Exception as error:
+        page_key = f"page_{active_tab}"
 
-            st.error(
-                f"CSV export failed: {error}"
-            )
+        filter_key = (
+            f"last_filter_{active_tab}"
+        )
 
-    csv_path = st.session_state.get(
-        export_key
-    )
-
-    export_filter = st.session_state.get(
-        f"export_filter_{active_tab}"
-    )
-
-    if (
-        csv_path
-        and os.path.exists(csv_path)
-        and export_filter == (
+        current_filter = (
             search_term,
             recommendation
         )
-    ):
 
-        csv_size = os.path.getsize(csv_path)
+        if (
+            st.session_state.get(filter_key)
+            != current_filter
+        ):
 
-        st.caption(
-            f"Prepared CSV size: "
-            f"{csv_size / (1024 * 1024):.2f} MB"
+            st.session_state[filter_key] = (
+                current_filter
+            )
+
+            st.session_state[page_key] = 1
+
+        if page_key not in st.session_state:
+
+            st.session_state[page_key] = 1
+
+        st.session_state[page_key] = min(
+            max(
+                st.session_state[page_key],
+                1
+            ),
+            total_pages
         )
 
-        if csv_size <= 20 * 1024 * 1024:
+        page_col, info_col = st.columns(
+            [1, 3],
+            vertical_alignment="bottom"
+        )
 
-            with open(csv_path, "rb") as csv_file:
+        with page_col:
 
-                st.download_button(
-                    "📥 Download Filtered CSV",
-                    data=csv_file.read(),
-                    file_name=f"{table_name}.csv",
-                    mime="text/csv",
-                    use_container_width=True,
-                    key=f"download_csv_{active_tab}"
+            page_number = st.number_input(
+                "Page Number",
+                min_value=1,
+                max_value=total_pages,
+                step=1,
+                key=page_key
+            )
+
+        with info_col:
+
+            st.caption(
+                f"Page {page_number:,} of "
+                f"{total_pages:,} | "
+                f"{filtered_count:,} matching records"
+            )
+
+        page_df = load_database_page(
+            table_name=table_name,
+            page_number=page_number,
+            page_size=PAGE_SIZE,
+            search_term=search_term,
+            recommendation=recommendation
+        )
+
+        page_df = page_df.drop(
+            columns=["_scef_row_id"],
+            errors="ignore"
+        )
+
+        st.dataframe(
+            page_df,
+            use_container_width=True,
+            height=600,
+            hide_index=True
+        )
+
+    # ======================================================
+    # 37. EXPORT CENTER
+    # ======================================================
+
+    st.write("")
+
+    with st.container(border=True):
+
+        render_section(
+            "Export Center",
+            "Download filtered database records"
+        )
+
+        export_key = (
+            f"export_path_{active_tab}"
+        )
+
+        if st.button(
+            "Prepare CSV Export",
+            type="primary",
+            key=f"prepare_csv_{active_tab}"
+        ):
+
+            try:
+
+                with st.spinner(
+                    "Preparing export..."
+                ):
+
+                    csv_path = export_database_to_csv(
+                        table_name=table_name,
+                        search_term=search_term,
+                        recommendation=recommendation
+                    )
+
+                    old_path = (
+                        st.session_state.get(
+                            export_key
+                        )
+                    )
+
+                    if (
+                        old_path
+                        and old_path != csv_path
+                        and os.path.exists(old_path)
+                    ):
+
+                        os.remove(old_path)
+
+                    st.session_state[export_key] = (
+                        csv_path
+                    )
+
+                    st.session_state[
+                        f"export_filter_{active_tab}"
+                    ] = (
+                        search_term,
+                        recommendation
+                    )
+
+                st.success(
+                    "CSV export prepared."
                 )
 
-        else:
+            except Exception as error:
 
-            st.warning(
-                "CSV exceeds 20 MB. "
-                "Use a dedicated authenticated "
-                "download service for larger exports."
+                st.error(
+                    f"Export failed: {error}"
+                )
+
+        csv_path = st.session_state.get(
+            export_key
+        )
+
+        export_filter = st.session_state.get(
+            f"export_filter_{active_tab}"
+        )
+
+        if (
+            csv_path
+            and os.path.exists(csv_path)
+            and export_filter == (
+                search_term,
+                recommendation
             )
+        ):
+
+            csv_size = os.path.getsize(
+                csv_path
+            )
+
+            st.caption(
+                f"Export size: "
+                f"{csv_size / (1024 * 1024):.2f} MB"
+            )
+
+            if csv_size <= 20 * 1024 * 1024:
+
+                with open(csv_path, "rb") as file:
+
+                    st.download_button(
+                        "📥 Download CSV",
+                        data=file.read(),
+                        file_name=f"{table_name}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                        key=f"download_csv_{active_tab}"
+                    )
+
+            else:
+
+                st.warning(
+                    "Export exceeds 20 MB. "
+                    "A dedicated authenticated "
+                    "download service is recommended."
+                )
 
 else:
 
-    st.warning(
-        "No saved database records found."
-    )
+    with st.container(border=True):
 
-    st.info(
-        "Configure the appropriate Bearer Token "
-        "in Streamlit Secrets and refresh the dataset."
-    )
+        st.warning(
+            "No database records available."
+        )
+
+        st.info(
+            "Configure your SCEF Bearer Token "
+            "and refresh this dataset."
+        )
+
+
+# ==========================================================
+# 38. FOOTER
+# ==========================================================
+
+st.markdown(
+    """
+    <div class="scef-footer">
+        SCEF Data Intelligence Platform
+        <br>
+        Enterprise Data Management |
+        PostgreSQL |
+        Streamlit
+    </div>
+    """,
+    unsafe_allow_html=True
+)
