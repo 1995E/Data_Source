@@ -11,7 +11,6 @@ import logging
 import html
 
 from datetime import datetime, timezone, date
-from decimal import Decimal
 
 import pandas as pd
 import requests
@@ -43,10 +42,6 @@ st.markdown(
     """
 <style>
 
-/* ======================================================
-   GLOBAL VARIABLES
-====================================================== */
-
 :root {
     --primary: #0F172A;
     --secondary: #2563EB;
@@ -60,10 +55,6 @@ st.markdown(
     --danger: #EF4444;
 }
 
-/* ======================================================
-   MAIN APPLICATION
-====================================================== */
-
 .stApp {
     background: #F3F6FB;
     color: #0F172A;
@@ -74,10 +65,6 @@ st.markdown(
     padding-top: 1.4rem;
     padding-bottom: 3rem;
 }
-
-/* ======================================================
-   SIDEBAR
-====================================================== */
 
 section[data-testid="stSidebar"] {
     background: #0F172A;
@@ -102,10 +89,6 @@ section[data-testid="stSidebar"] [data-testid="stMetricLabel"] {
     color: #CBD5E1;
 }
 
-/* ======================================================
-   APPLICATION HEADER
-====================================================== */
-
 .scef-header {
     background: linear-gradient(
         120deg,
@@ -113,14 +96,11 @@ section[data-testid="stSidebar"] [data-testid="stMetricLabel"] {
         #172554 55%,
         #1D4ED8 100%
     );
-
     padding: 32px 36px;
     border-radius: 18px;
     margin-bottom: 24px;
     color: #FFFFFF;
-
-    box-shadow:
-        0 12px 35px rgba(15, 23, 42, 0.14);
+    box-shadow: 0 12px 35px rgba(15, 23, 42, 0.14);
 }
 
 .scef-header h1 {
@@ -136,10 +116,6 @@ section[data-testid="stSidebar"] [data-testid="stMetricLabel"] {
     margin: 0;
 }
 
-/* ======================================================
-   SECTION HEADERS
-====================================================== */
-
 .section-title {
     font-size: 19px;
     font-weight: 700;
@@ -153,19 +129,12 @@ section[data-testid="stSidebar"] [data-testid="stMetricLabel"] {
     margin-bottom: 18px;
 }
 
-/* ======================================================
-   KPI CARDS
-====================================================== */
-
 .kpi-card {
     background: #FFFFFF;
     padding: 23px;
     border-radius: 16px;
     border: 1px solid #E2E8F0;
-
-    box-shadow:
-        0 4px 18px rgba(15, 23, 42, 0.04);
-
+    box-shadow: 0 4px 18px rgba(15, 23, 42, 0.04);
     min-height: 145px;
 }
 
@@ -191,10 +160,6 @@ section[data-testid="stSidebar"] [data-testid="stMetricLabel"] {
     margin-top: 7px;
 }
 
-/* ======================================================
-   NAVIGATION
-====================================================== */
-
 div[data-testid="stSegmentedControl"] {
     background: #FFFFFF;
     padding: 10px;
@@ -202,10 +167,6 @@ div[data-testid="stSegmentedControl"] {
     border: 1px solid #E2E8F0;
     margin-bottom: 18px;
 }
-
-/* ======================================================
-   CONTAINERS
-====================================================== */
 
 div[data-testid="stVerticalBlockBorderWrapper"] {
     border-radius: 16px;
@@ -215,10 +176,6 @@ div[data-testid="stDataFrame"] {
     border-radius: 12px;
     overflow: hidden;
 }
-
-/* ======================================================
-   BUTTONS
-====================================================== */
 
 .stButton > button[kind="primary"] {
     background: #2563EB;
@@ -242,21 +199,10 @@ div[data-testid="stDataFrame"] {
     min-height: 43px;
 }
 
-/* ======================================================
-   INPUT CONTROLS
-====================================================== */
-
-div[data-baseweb="input"] {
-    border-radius: 9px;
-}
-
+div[data-baseweb="input"],
 div[data-baseweb="select"] {
     border-radius: 9px;
 }
-
-/* ======================================================
-   STATUS BADGES
-====================================================== */
 
 .status-online {
     display: inline-block;
@@ -278,10 +224,6 @@ div[data-baseweb="select"] {
     font-weight: 700;
 }
 
-/* ======================================================
-   FOOTER
-====================================================== */
-
 .scef-footer {
     text-align: center;
     padding: 25px;
@@ -291,12 +233,7 @@ div[data-baseweb="select"] {
     border-top: 1px solid #E2E8F0;
 }
 
-/* ======================================================
-   RESPONSIVE
-====================================================== */
-
 @media (max-width: 768px) {
-
     .block-container {
         padding-left: 1rem;
         padding-right: 1rem;
@@ -313,11 +250,9 @@ div[data-baseweb="select"] {
     .kpi-value {
         font-size: 23px;
     }
-
 }
 
 @media (prefers-color-scheme: dark) {
-
     .stApp {
         background: #0B1220;
         color: #E2E8F0;
@@ -346,7 +281,6 @@ div[data-baseweb="select"] {
         background: #172033;
         border-color: #334155;
     }
-
 }
 
 </style>
@@ -356,7 +290,7 @@ div[data-baseweb="select"] {
 
 
 # ==========================================================
-# 3. UI HELPER FUNCTIONS
+# 3. UI HELPERS
 # ==========================================================
 
 def render_kpi(label, value, footer=""):
@@ -367,11 +301,9 @@ def render_kpi(label, value, footer=""):
             <div class="kpi-label">
                 {html.escape(str(label))}
             </div>
-
             <div class="kpi-value">
                 {html.escape(str(value))}
             </div>
-
             <div class="kpi-footer">
                 {html.escape(str(footer))}
             </div>
@@ -388,7 +320,6 @@ def render_section(title, subtitle=""):
         <div class="section-title">
             {html.escape(str(title))}
         </div>
-
         <div class="section-subtitle">
             {html.escape(str(subtitle))}
         </div>
@@ -419,13 +350,6 @@ def render_status(label, online=True):
 # 4. DATABASE CONFIGURATION
 # ==========================================================
 
-# Required Streamlit Secrets:
-#
-# DATABASE_URL = "postgresql+psycopg2://..."
-# SCEF_TRACKING_WO_BEARER_TOKEN = "..."
-# SCEF_COMPLETE_MATERIAL_BEARER_TOKEN = "..."
-# SCEF_MRP_BEARER_TOKEN = "..."
-
 DATABASE_URL = st.secrets["DATABASE_URL"]
 
 PAGE_SIZE = 1000
@@ -442,6 +366,10 @@ MAX_API_RETRIES = 3
 MIN_API_BATCH_SIZE = 100
 
 MAX_TRACKING_WO_BATCH_SIZE = 10000
+
+# NEW: TRACKING PR CONFIGURATION
+MAX_TRACKING_PR_BATCH_SIZE = 10000
+
 MAX_STANDARD_BATCH_SIZE = 100000
 
 PROGRESS_UPDATE_INTERVAL = 2.0
@@ -483,6 +411,10 @@ COUNTRY = "Angola"
 
 CONFIG = {
 
+    # ======================================================
+    # TRACKING WO
+    # ======================================================
+
     "Tracking WO": {
 
         "title": "SCEF Tracking Work Orders",
@@ -508,6 +440,10 @@ CONFIG = {
 
         "response_type": "json"
     },
+
+    # ======================================================
+    # MATERIAL OVERVIEW
+    # ======================================================
 
     "Material Overview": {
 
@@ -536,6 +472,10 @@ CONFIG = {
         "response_type": "excel"
     },
 
+    # ======================================================
+    # MRP REVIEW
+    # ======================================================
+
     "MRP Review": {
 
         "title": "SCEF Planned Orders",
@@ -562,6 +502,36 @@ CONFIG = {
             "selected": ["Opened"],
             "currentlyShown": 100
         },
+
+        "response_type": "json"
+    },
+
+    # ======================================================
+    # NEW TAB: TRACKING PR
+    # ======================================================
+
+    "Tracking PR": {
+
+        "title": "SCEF Tracking Purchase Requisitions",
+
+        "endpoint": (
+            API_BASE_URL
+            + "/api/v1/pr/tracking-for-pr"
+        ),
+
+        "table": "tracking_pr",
+
+        "button": "Refresh Tracking PR",
+
+        "token_secret": (
+            "SCEF_TRACKING_PR_BEARER_TOKEN"
+        ),
+
+        "default_batch_size": 2000,
+
+        "max_batch_size": MAX_TRACKING_PR_BATCH_SIZE,
+
+        "default_filter": None,
 
         "response_type": "json"
     }
@@ -597,7 +567,10 @@ def get_api_token(config):
 ALLOWED_TABLES = {
     "tracking_wo",
     "complete_material_overview",
-    "planned_orders"
+    "planned_orders",
+
+    # NEW
+    "tracking_pr"
 }
 
 
@@ -722,9 +695,7 @@ def build_sql_filter(
 
     validate_table_name(table_name)
 
-    columns = get_table_columns(
-        table_name
-    )
+    columns = get_table_columns(table_name)
 
     conditions = []
     params = {}
@@ -905,9 +876,7 @@ def get_recommendation_options(table_name):
     if not table_exists(table_name):
         return ["All"]
 
-    columns = get_table_columns(
-        table_name
-    )
+    columns = get_table_columns(table_name)
 
     rec_cols = [
         col
@@ -933,9 +902,7 @@ def get_recommendation_options(table_name):
 
     with engine.connect() as conn:
 
-        rows = conn.execute(
-            query
-        ).fetchall()
+        rows = conn.execute(query).fetchall()
 
     return ["All"] + [
         row[0]
@@ -991,15 +958,8 @@ def create_api_session():
         pool_maxsize=5
     )
 
-    session.mount(
-        "https://",
-        adapter
-    )
-
-    session.mount(
-        "http://",
-        adapter
-    )
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
 
     return session
 
@@ -1040,9 +1000,7 @@ def extract_api_items(data):
                     "data"
                 ]:
 
-                    nested = value.get(
-                        nested_key
-                    )
+                    nested = value.get(nested_key)
 
                     if isinstance(nested, list):
                         return nested
@@ -1150,9 +1108,7 @@ def fast_copy_rows(
         for col in columns
     )
 
-    # ======================================================
     # PSYCOPG 3
-    # ======================================================
 
     if hasattr(cursor, "copy"):
 
@@ -1176,9 +1132,7 @@ def fast_copy_rows(
 
         return len(rows)
 
-    # ======================================================
     # PSYCOPG2
-    # ======================================================
 
     if hasattr(cursor, "copy_expert"):
 
@@ -1190,15 +1144,13 @@ def fast_copy_rows(
             lineterminator="\n"
         )
 
-        # PostgreSQL CSV NULL marker:
-        # unquoted \N represents SQL NULL.
-        # Actual string values are quoted to
-        # distinguish them from NULL.
+        # Quote all non-NULL values so literal \N
+        # cannot be mistaken for SQL NULL.
 
         for row in rows:
 
             writer.writerow([
-                r"\N"
+                None
                 if value is None
                 else str(value)
                 for value in row
@@ -1210,7 +1162,7 @@ def fast_copy_rows(
             f"COPY {quote_identifier(table_name)} "
             f"({quoted_columns}) "
             "FROM STDIN WITH "
-            "(FORMAT CSV, NULL '\\N')"
+            "(FORMAT CSV, NULL '')"
         )
 
         cursor.copy_expert(
@@ -1435,9 +1387,7 @@ def fetch_api_page(
     status_placeholder
 ):
 
-    current_count = int(
-        requested_count
-    )
+    current_count = int(requested_count)
 
     min_batch_size = min(
         current_count,
@@ -1447,6 +1397,9 @@ def fetch_api_page(
     retry_number = 0
 
     while True:
+
+        # Compatible with Tracking WO, Tracking PR,
+        # and MRP Review API payloads.
 
         payload = {
             "apiName": None,
@@ -1781,6 +1734,10 @@ def fetch_and_save_to_postgresql(
                     extraction_complete = True
                     break
 
+                # A short page may indicate the final page.
+                # Request the next offset to confirm when
+                # the API does not provide a total count.
+
                 if delay > 0:
 
                     time.sleep(delay)
@@ -2102,7 +2059,6 @@ def download_material_excel(
     except Exception:
 
         if os.path.exists(temp_path):
-
             os.remove(temp_path)
 
         raise
@@ -2174,10 +2130,6 @@ def import_material_excel_fast(
                 "Excel workbook is empty."
             )
 
-        # ==================================================
-        # NORMALIZE COLUMN NAMES
-        # ==================================================
-
         columns = []
         used_names = set()
 
@@ -2217,10 +2169,6 @@ def import_material_excel_fast(
             used_names.add(column_name)
             columns.append(column_name)
 
-        # ==================================================
-        # CREATE STAGING TABLE
-        # ==================================================
-
         create_staging_table(
             staging_table,
             columns
@@ -2228,12 +2176,7 @@ def import_material_excel_fast(
 
         staging_created = True
 
-        # ==================================================
-        # OPEN ONE DATABASE CONNECTION
-        # ==================================================
-
         raw_connection = engine.raw_connection()
-
         cursor = raw_connection.cursor()
 
         cursor.execute(
@@ -2251,10 +2194,6 @@ def import_material_excel_fast(
             "Importing Material Overview "
             "into PostgreSQL..."
         )
-
-        # ==================================================
-        # STREAM EXCEL ROWS
-        # ==================================================
 
         for row in rows_iterator:
 
@@ -2316,10 +2255,6 @@ def import_material_excel_fast(
                 tuple(normalized_row)
             )
 
-            # ==============================================
-            # COPY BATCH
-            # ==============================================
-
             if len(batch_rows) >= batch_size:
 
                 inserted = fast_copy_rows(
@@ -2334,13 +2269,7 @@ def import_material_excel_fast(
 
                 batch_rows.clear()
 
-                current_time = (
-                    time.monotonic()
-                )
-
-                # ==========================================
-                # THROTTLED UI UPDATES
-                # ==========================================
+                current_time = time.monotonic()
 
                 if (
                     current_time
@@ -2397,13 +2326,7 @@ def import_material_excel_fast(
                         f"{elapsed:,.1f} seconds"
                     )
 
-                    last_ui_update = (
-                        current_time
-                    )
-
-        # ==================================================
-        # INSERT FINAL BATCH
-        # ==================================================
+                    last_ui_update = current_time
 
         if batch_rows:
 
@@ -2425,10 +2348,6 @@ def import_material_excel_fast(
                 "Excel contains no material records."
             )
 
-        # ==================================================
-        # VALIDATE ROW COUNT
-        # ==================================================
-
         cursor.execute(
             f"""
             SELECT COUNT(*)
@@ -2444,10 +2363,6 @@ def import_material_excel_fast(
                 "PostgreSQL record count mismatch."
             )
 
-        # ==================================================
-        # COMMIT IMPORT
-        # ==================================================
-
         raw_connection.commit()
 
         cursor.close()
@@ -2455,10 +2370,6 @@ def import_material_excel_fast(
 
         raw_connection.close()
         raw_connection = None
-
-        # ==================================================
-        # ATOMIC TABLE REPLACEMENT
-        # ==================================================
 
         replace_database_table(
             staging_table=staging_table,
@@ -2517,9 +2428,7 @@ def import_material_excel_fast(
         if raw_connection is not None:
 
             try:
-
                 raw_connection.rollback()
-
             except Exception:
                 pass
 
@@ -2534,15 +2443,12 @@ def import_material_excel_fast(
     finally:
 
         if cursor is not None:
-
             cursor.close()
 
         if raw_connection is not None:
-
             raw_connection.close()
 
         if workbook is not None:
-
             workbook.close()
 
 
@@ -2559,7 +2465,6 @@ def refresh_material_overview(
 ):
 
     excel_path = None
-
     status = st.empty()
 
     try:
@@ -2585,7 +2490,6 @@ def refresh_material_overview(
             excel_path
             and os.path.exists(excel_path)
         ):
-
             os.remove(excel_path)
 
 
@@ -2664,7 +2568,6 @@ def export_database_to_csv(
         temp_file.close()
 
         if os.path.exists(temp_path):
-
             os.remove(temp_path)
 
         raise
@@ -2691,12 +2594,15 @@ st.markdown(
 # 28. NAVIGATION
 # ==========================================================
 
+# UPDATED: TRACKING PR ADDED
+
 active_tab = st.segmented_control(
     "Workspace",
     [
         "Tracking WO",
         "Material Overview",
-        "MRP Review"
+        "MRP Review",
+        "Tracking PR"
     ],
     default="Tracking WO",
     label_visibility="collapsed"
@@ -3046,7 +2952,7 @@ if table_exists(table_name):
             search_term = st.text_input(
                 "Search Records",
                 placeholder=(
-                    "Search WO, material, plant, "
+                    "Search WO, PR, material, plant, "
                     "description or other fields..."
                 ),
                 key=f"search_{active_tab}"
