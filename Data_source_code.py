@@ -3026,11 +3026,6 @@ if table_exists(table_name):
         table_name
     )
 
-    render_section(
-        "Executive Overview",
-        "Live metrics from the PostgreSQL database"
-    )
-
     # ======================================================
     # 34. SEARCH AND FILTER PANEL
     # ======================================================
