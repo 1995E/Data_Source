@@ -65,12 +65,6 @@ MAX_STANDARD_BATCH_SIZE = 100000
 
 PROGRESS_UPDATE_INTERVAL = 2.0
 
-# Maximum downloadable file size: 200 MiB.
-MAX_DOWNLOAD_SIZE_MB = 200
-MAX_DOWNLOAD_SIZE_BYTES = (
-    MAX_DOWNLOAD_SIZE_MB * 1024 * 1024
-)
-
 
 @st.cache_resource
 def get_engine():
@@ -133,6 +127,10 @@ CONFIG = {
 
         "response_type": "json"
     },
+
+    # ======================================================
+    # MATERIAL OVERVIEW: EXCEL EXPORT API
+    # ======================================================
 
     "Material Overview": {
 
@@ -701,6 +699,17 @@ def fast_copy_rows(
     rows
 ):
 
+    """
+    Fast PostgreSQL COPY.
+
+    Uses the existing cursor and transaction.
+
+    No commit is performed here.
+
+    This avoids opening a new database connection
+    for every Excel batch.
+    """
+
     if not rows:
         return 0
 
@@ -713,6 +722,10 @@ def fast_copy_rows(
         f"COPY {quote_identifier(table_name)} "
         f"({quoted_columns}) FROM STDIN"
     )
+
+    # ------------------------------------------------------
+    # PSYCOPG 3
+    # ------------------------------------------------------
 
     if hasattr(cursor, "copy"):
 
@@ -728,6 +741,10 @@ def fast_copy_rows(
                 )
 
         return len(rows)
+
+    # ------------------------------------------------------
+    # PSYCOPG2
+    # ------------------------------------------------------
 
     if hasattr(cursor, "copy_expert"):
 
@@ -760,7 +777,8 @@ def fast_copy_rows(
         return len(rows)
 
     raise RuntimeError(
-        "PostgreSQL COPY is not supported."
+        "PostgreSQL COPY is not supported "
+        "by the configured database driver."
     )
 
 
@@ -1421,8 +1439,7 @@ def download_material_excel(
     url,
     headers,
     country,
-    status_placeholder,
-    max_size_bytes=None
+    status_placeholder
 ):
 
     payload = build_material_export_payload()
@@ -1487,20 +1504,6 @@ def download_material_excel(
                                 "SCEF did not return an Excel file."
                             )
 
-                        content_length = response.headers.get(
-                            "Content-Length"
-                        )
-
-                        if (
-                            max_size_bytes is not None
-                            and content_length
-                            and int(content_length) > max_size_bytes
-                        ):
-                            raise ValueError(
-                                "SCEF Excel file exceeds "
-                                f"{MAX_DOWNLOAD_SIZE_MB} MB."
-                            )
-
                         downloaded_bytes = 0
 
                         with open(temp_path, "wb") as file:
@@ -1511,19 +1514,9 @@ def download_material_excel(
 
                                 if chunk:
 
-                                    downloaded_bytes += len(chunk)
-
-                                    if (
-                                        max_size_bytes is not None
-                                        and downloaded_bytes
-                                        > max_size_bytes
-                                    ):
-                                        raise ValueError(
-                                            "SCEF Excel file exceeds "
-                                            f"{MAX_DOWNLOAD_SIZE_MB} MB."
-                                        )
-
                                     file.write(chunk)
+
+                                    downloaded_bytes += len(chunk)
 
                     if downloaded_bytes == 0:
                         raise ValueError(
@@ -1591,8 +1584,21 @@ def download_material_excel(
 def import_material_excel_fast(
     excel_path,
     table_name,
-    batch_size=100000
+    batch_size=10000
 ):
+
+    """
+    Optimized Excel import:
+
+    - openpyxl read_only=True
+    - No pandas DataFrame conversion
+    - Direct PostgreSQL COPY
+    - Reusable database connection
+    - 10,000-row batches
+    - Single import transaction
+    - Reduced Streamlit UI updates
+    - Atomic table replacement
+    """
 
     validate_table_name(table_name)
 
@@ -1647,6 +1653,10 @@ def import_material_excel_fast(
                 "Excel workbook is empty."
             )
 
+        # --------------------------------------------------
+        # NORMALIZE COLUMN NAMES
+        # --------------------------------------------------
+
         columns = []
         used_names = set()
 
@@ -1680,6 +1690,10 @@ def import_material_excel_fast(
             used_names.add(column_name)
             columns.append(column_name)
 
+        # --------------------------------------------------
+        # CREATE STAGING TABLE
+        # --------------------------------------------------
+
         create_staging_table(
             staging_table,
             columns
@@ -1687,8 +1701,15 @@ def import_material_excel_fast(
 
         staging_created = True
 
+        # --------------------------------------------------
+        # OPEN ONE DATABASE CONNECTION
+        # --------------------------------------------------
+
         raw_connection = engine.raw_connection()
         cursor = raw_connection.cursor()
+
+        # PostgreSQL settings for the import transaction.
+        # LOCAL settings apply only until commit/rollback.
 
         cursor.execute(
             "SET LOCAL synchronous_commit = OFF"
@@ -1705,6 +1726,10 @@ def import_material_excel_fast(
             "Importing Material Overview into "
             "PostgreSQL using optimized COPY..."
         )
+
+        # --------------------------------------------------
+        # STREAM EXCEL ROWS
+        # --------------------------------------------------
 
         for row in rows_iterator:
 
@@ -1759,6 +1784,10 @@ def import_material_excel_fast(
                 tuple(normalized_row)
             )
 
+            # ----------------------------------------------
+            # COPY BATCH
+            # ----------------------------------------------
+
             if len(batch_rows) >= batch_size:
 
                 inserted = fast_copy_rows(
@@ -1774,6 +1803,10 @@ def import_material_excel_fast(
                 batch_rows.clear()
 
                 current_time = time.monotonic()
+
+                # ------------------------------------------
+                # THROTTLED UI UPDATES
+                # ------------------------------------------
 
                 if (
                     current_time - last_ui_update
@@ -1831,6 +1864,10 @@ def import_material_excel_fast(
 
                     last_ui_update = current_time
 
+        # --------------------------------------------------
+        # INSERT FINAL BATCH
+        # --------------------------------------------------
+
         if batch_rows:
 
             inserted = fast_copy_rows(
@@ -1850,6 +1887,10 @@ def import_material_excel_fast(
                 "Excel contains no material records."
             )
 
+        # --------------------------------------------------
+        # VALIDATE ROW COUNT
+        # --------------------------------------------------
+
         cursor.execute(
             f"""
             SELECT COUNT(*)
@@ -1865,6 +1906,10 @@ def import_material_excel_fast(
                 "PostgreSQL record count mismatch."
             )
 
+        # --------------------------------------------------
+        # COMMIT IMPORT
+        # --------------------------------------------------
+
         raw_connection.commit()
 
         cursor.close()
@@ -1872,6 +1917,10 @@ def import_material_excel_fast(
 
         raw_connection.close()
         raw_connection = None
+
+        # --------------------------------------------------
+        # ATOMIC TABLE REPLACEMENT
+        # --------------------------------------------------
 
         replace_database_table(
             staging_table=staging_table,
@@ -1995,7 +2044,7 @@ def refresh_material_overview(
 
 
 # ==========================================================
-# 24. CSV EXPORT (UP TO 200 MB)
+# 24. CSV EXPORT
 # ==========================================================
 
 def export_database_to_csv(
@@ -2057,18 +2106,6 @@ def export_database_to_csv(
                     break
 
                 writer.writerows(rows)
-
-                temp_file.flush()
-
-                if (
-                    temp_file.tell()
-                    > MAX_DOWNLOAD_SIZE_BYTES
-                ):
-
-                    raise ValueError(
-                        "CSV export exceeds the "
-                        f"{MAX_DOWNLOAD_SIZE_MB} MB limit."
-                    )
 
         temp_file.close()
 
@@ -2169,7 +2206,7 @@ with st.sidebar:
         )
 
         st.caption(
-            "Default: 100,000 records per batch."
+            "Recommended: 10,000 records per batch."
         )
 
         apply_filter = False
@@ -2499,60 +2536,34 @@ if table_exists(table_name):
     )
 
     # ======================================================
-    # 34. EXPORT DATABASE RECORDS
+    # 34. CSV EXPORT
     # ======================================================
 
     st.divider()
 
-    st.subheader("Export Database Records")
-
-    st.caption(
-        "Export complete or filtered PostgreSQL "
-        f"records up to {MAX_DOWNLOAD_SIZE_MB} MB."
+    st.subheader(
+        "Export Database Records"
     )
 
-    export_all = st.checkbox(
-        "Export all records (ignore search filters)",
-        value=True,
-        key=f"export_all_{active_tab}"
-    )
-
-    export_search = (
-        ""
-        if export_all
-        else search_term
-    )
-
-    export_recommendation = (
-        "All"
-        if export_all
-        else recommendation
-    )
-
-    export_key = f"export_path_{active_tab}"
-    export_filter_key = f"export_filter_{active_tab}"
-
-    current_export_filter = (
-        export_search,
-        export_recommendation
+    export_key = (
+        f"export_path_{active_tab}"
     )
 
     if st.button(
-        "Prepare CSV Export",
-        key=f"prepare_csv_{active_tab}",
-        use_container_width=True
+        "Prepare Filtered CSV",
+        key=f"prepare_csv_{active_tab}"
     ):
 
         try:
 
             with st.spinner(
-                "Preparing complete CSV export..."
+                "Preparing CSV export..."
             ):
 
                 csv_path = export_database_to_csv(
                     table_name=table_name,
-                    search_term=export_search,
-                    recommendation=export_recommendation
+                    search_term=search_term,
+                    recommendation=recommendation
                 )
 
                 old_path = st.session_state.get(
@@ -2569,8 +2580,11 @@ if table_exists(table_name):
                 st.session_state[export_key] = csv_path
 
                 st.session_state[
-                    export_filter_key
-                ] = current_export_filter
+                    f"export_filter_{active_tab}"
+                ] = (
+                    search_term,
+                    recommendation
+                )
 
             st.success(
                 "CSV export prepared successfully."
@@ -2587,29 +2601,32 @@ if table_exists(table_name):
     )
 
     export_filter = st.session_state.get(
-        export_filter_key
+        f"export_filter_{active_tab}"
     )
 
     if (
         csv_path
         and os.path.exists(csv_path)
-        and export_filter == current_export_filter
+        and export_filter == (
+            search_term,
+            recommendation
+        )
     ):
 
         csv_size = os.path.getsize(csv_path)
 
         st.caption(
-            "Prepared CSV size: "
+            f"Prepared CSV size: "
             f"{csv_size / (1024 * 1024):.2f} MB"
         )
 
-        if csv_size <= MAX_DOWNLOAD_SIZE_BYTES:
+        if csv_size <= 20 * 1024 * 1024:
 
             with open(csv_path, "rb") as csv_file:
 
                 st.download_button(
-                    "📥 Download CSV (Up to 200 MB)",
-                    data=csv_file,
+                    "📥 Download Filtered CSV",
+                    data=csv_file.read(),
                     file_name=f"{table_name}.csv",
                     mime="text/csv",
                     use_container_width=True,
@@ -2618,129 +2635,11 @@ if table_exists(table_name):
 
         else:
 
-            st.error(
-                f"CSV exceeds the "
-                f"{MAX_DOWNLOAD_SIZE_MB} MB limit."
+            st.warning(
+                "CSV exceeds 20 MB. "
+                "Use a dedicated authenticated "
+                "download service for larger exports."
             )
-
-    # ======================================================
-    # 35. DIRECT SCEF EXCEL DOWNLOAD
-    # ======================================================
-
-    if is_excel_export:
-
-        st.divider()
-
-        st.subheader(
-            "Download Original SCEF Excel"
-        )
-
-        st.caption(
-            "Download the original XLSX file directly "
-            "from the SCEF Material Overview export API. "
-            "Maximum supported size: 200 MB."
-        )
-
-        excel_export_key = (
-            "material_excel_export_path"
-        )
-
-        if st.button(
-            "Prepare Original SCEF Excel",
-            use_container_width=True,
-            disabled=not bool(auth_token),
-            key="prepare_original_material_excel"
-        ):
-
-            try:
-
-                headers = build_headers(
-                    token=auth_token,
-                    origin=origin_url
-                )
-
-                with st.spinner(
-                    "Downloading original SCEF Excel..."
-                ):
-
-                    excel_path = download_material_excel(
-                        url=api_url,
-                        headers=headers,
-                        country=country,
-                        status_placeholder=st.empty(),
-                        max_size_bytes=MAX_DOWNLOAD_SIZE_BYTES
-                    )
-
-                    old_excel_path = st.session_state.get(
-                        excel_export_key
-                    )
-
-                    if (
-                        old_excel_path
-                        and old_excel_path != excel_path
-                        and os.path.exists(old_excel_path)
-                    ):
-                        os.remove(old_excel_path)
-
-                    st.session_state[
-                        excel_export_key
-                    ] = excel_path
-
-                st.success(
-                    "Original SCEF Excel prepared."
-                )
-
-            except Exception as error:
-
-                st.error(
-                    f"Excel preparation failed: {error}"
-                )
-
-        prepared_excel = st.session_state.get(
-            excel_export_key
-        )
-
-        if (
-            prepared_excel
-            and os.path.exists(prepared_excel)
-        ):
-
-            excel_size = os.path.getsize(
-                prepared_excel
-            )
-
-            st.caption(
-                "Prepared Excel size: "
-                f"{excel_size / (1024 * 1024):.2f} MB"
-            )
-
-            if excel_size <= MAX_DOWNLOAD_SIZE_BYTES:
-
-                with open(
-                    prepared_excel,
-                    "rb"
-                ) as excel_file:
-
-                    st.download_button(
-                        "📥 Download Original SCEF Excel",
-                        data=excel_file,
-                        file_name=(
-                            "SCEF_Material_Overview.xlsx"
-                        ),
-                        mime=(
-                            "application/vnd.openxmlformats-"
-                            "officedocument.spreadsheetml.sheet"
-                        ),
-                        use_container_width=True,
-                        key="download_original_material_excel"
-                    )
-
-            else:
-
-                st.error(
-                    "Prepared Excel exceeds "
-                    f"{MAX_DOWNLOAD_SIZE_MB} MB."
-                )
 
 else:
 
