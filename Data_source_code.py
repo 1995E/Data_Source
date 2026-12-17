@@ -5,10 +5,9 @@ import json
 import time
 import uuid
 import math
+import tempfile
 import hashlib
 import logging
-import tempfile
-import re
 
 from datetime import datetime, timezone
 
@@ -37,6 +36,14 @@ st.title("📊 SCEF Data Extractor")
 # ==========================================================
 # 2. DATABASE CONFIGURATION
 # ==========================================================
+
+# Required Streamlit Secrets:
+#
+# DATABASE_URL = "postgresql+psycopg2://..."
+#
+# SCEF_TRACKING_WO_BEARER_TOKEN = "..."
+# SCEF_MATERIAL_BEARER_TOKEN = "..."
+# SCEF_MRP_BEARER_TOKEN = "..."
 
 DATABASE_URL = st.secrets["DATABASE_URL"]
 
@@ -202,8 +209,7 @@ def get_api_token(config):
 ALLOWED_TABLES = {
     "tracking_wo",
     "material_overview",
-    "planned_orders",
-    "material_price"
+    "planned_orders"
 }
 
 
@@ -682,6 +688,21 @@ def copy_dataframe_to_postgresql(
     table_name
 ):
 
+    """
+    Supports:
+
+    1. psycopg2:
+       cursor.copy_expert()
+
+    2. psycopg 3:
+       cursor.copy()
+
+    3. Other compatible SQLAlchemy drivers:
+       DataFrame.to_sql() fallback
+
+    Preserves SQL NULL values and literal strings.
+    """
+
     if df.empty:
         return
 
@@ -705,6 +726,10 @@ def copy_dataframe_to_postgresql(
 
         try:
 
+            # ------------------------------------------------
+            # PSYCOPG 3
+            # ------------------------------------------------
+
             if hasattr(cursor, "copy"):
 
                 with cursor.copy(copy_sql) as copy:
@@ -722,7 +747,12 @@ def copy_dataframe_to_postgresql(
                         )
 
                 raw_connection.commit()
+
                 return
+
+            # ------------------------------------------------
+            # PSYCOPG2
+            # ------------------------------------------------
 
             elif hasattr(cursor, "copy_expert"):
 
@@ -733,6 +763,9 @@ def copy_dataframe_to_postgresql(
                     quoting=csv.QUOTE_MINIMAL,
                     lineterminator="\n"
                 )
+
+                # Use CSV mode with an explicit null marker.
+                # Quote literal values equal to the marker.
 
                 null_marker = "__SCEF_SQL_NULL__"
 
@@ -763,7 +796,12 @@ def copy_dataframe_to_postgresql(
                 raw_connection.commit()
 
                 buffer.close()
+
                 return
+
+            # ------------------------------------------------
+            # FALLBACK
+            # ------------------------------------------------
 
             else:
 
@@ -782,6 +820,10 @@ def copy_dataframe_to_postgresql(
 
         raw_connection.close()
 
+    # ------------------------------------------------------
+    # SQLALCHEMY FALLBACK
+    # ------------------------------------------------------
+
     with engine.begin() as conn:
 
         df.to_sql(
@@ -795,493 +837,7 @@ def copy_dataframe_to_postgresql(
 
 
 # ==========================================================
-# 16. MATERIAL PRICE UTILITIES
-# ==========================================================
-
-def normalize_material_number(value):
-
-    """
-    Normalize material numbers for reliable matching.
-
-    Examples:
-    12345.0 -> 12345
-    ' 12345 ' -> 12345
-
-    Leading zeros in text values are preserved.
-    """
-
-    if pd.isna(value):
-        return None
-
-    value = str(value).strip()
-
-    if not value:
-        return None
-
-    if value.lower() in ("nan", "none", "null"):
-        return None
-
-    if re.fullmatch(r"\d+\.0+", value):
-        value = value.split(".")[0]
-
-    return value
-
-
-def normalize_column_name(value):
-
-    return re.sub(
-        r"[^a-z0-9]",
-        "",
-        str(value).lower()
-    )
-
-
-def identify_excel_columns(df):
-
-    """
-    Identify required Excel columns even when
-    capitalization or spacing differs.
-    """
-
-    column_map = {
-        normalize_column_name(col): col
-        for col in df.columns
-    }
-
-    material_candidates = [
-        "materialnumber",
-        "materialno",
-        "materialnum",
-        "material"
-    ]
-
-    valuation_candidates = [
-        "valuationtype",
-        "valuation"
-    ]
-
-    price_candidates = [
-        "itemprice",
-        "unitprice"
-    ]
-
-    def find_column(candidates):
-
-        for candidate in candidates:
-
-            if candidate in column_map:
-                return column_map[candidate]
-
-        return None
-
-    material_col = find_column(material_candidates)
-
-    valuation_col = find_column(valuation_candidates)
-
-    price_col = find_column(price_candidates)
-
-    missing = []
-
-    if material_col is None:
-        missing.append("Material Number")
-
-    if valuation_col is None:
-        missing.append("Valuation Type")
-
-    if price_col is None:
-        missing.append("Item Price")
-
-    if missing:
-
-        raise ValueError(
-            "Missing required Excel columns: "
-            + ", ".join(missing)
-            + ". Available columns: "
-            + ", ".join(map(str, df.columns))
-        )
-
-    return material_col, valuation_col, price_col
-
-
-# ==========================================================
-# 17. PROCESS MATERIAL PRICE EXCEL
-# ==========================================================
-
-def process_material_price_excel(uploaded_file):
-
-    """
-    Reads Excel and keeps only BLOC-* valuation types.
-
-    Returns:
-        processed_df
-        statistics
-    """
-
-    excel_df = pd.read_excel(
-        uploaded_file,
-        dtype=str,
-        engine="openpyxl"
-    )
-
-    if excel_df.empty:
-
-        raise ValueError(
-            "The uploaded Excel file is empty."
-        )
-
-    (
-        material_col,
-        valuation_col,
-        price_col
-    ) = identify_excel_columns(excel_df)
-
-    original_count = len(excel_df)
-
-    # ------------------------------------------------------
-    # FILTER VALUATION TYPE
-    # ------------------------------------------------------
-
-    valuation_series = (
-        excel_df[valuation_col]
-        .fillna("")
-        .astype(str)
-        .str.strip()
-        .str.upper()
-    )
-
-    bloc_mask = valuation_series.str.match(
-        r"^BLOC-.*$",
-        na=False
-    )
-
-    bloc_df = excel_df.loc[bloc_mask].copy()
-
-    if bloc_df.empty:
-
-        raise ValueError(
-            "No records found with Valuation Type "
-            "starting with BLOC-."
-        )
-
-    # ------------------------------------------------------
-    # NORMALIZE MATERIAL NUMBER
-    # ------------------------------------------------------
-
-    bloc_df["materialNumber"] = (
-        bloc_df[material_col]
-        .map(normalize_material_number)
-    )
-
-    bloc_df = bloc_df[
-        bloc_df["materialNumber"].notna()
-    ].copy()
-
-    if bloc_df.empty:
-
-        raise ValueError(
-            "No valid material numbers found."
-        )
-
-    # ------------------------------------------------------
-    # NORMALIZE PRICE
-    # ------------------------------------------------------
-
-    bloc_df["Item Price"] = (
-        bloc_df[price_col]
-        .astype("string")
-        .str.strip()
-    )
-
-    # ------------------------------------------------------
-    # STANDARDIZE VALUATION TYPE
-    # ------------------------------------------------------
-
-    bloc_df["Valuation Type"] = (
-        bloc_df[valuation_col]
-        .astype(str)
-        .str.strip()
-        .str.upper()
-    )
-
-    # ------------------------------------------------------
-    # REMOVE DUPLICATE MATERIAL NUMBERS
-    # ------------------------------------------------------
-
-    duplicate_count = int(
-        bloc_df.duplicated(
-            subset=["materialNumber"]
-        ).sum()
-    )
-
-    bloc_df = bloc_df.drop_duplicates(
-        subset=["materialNumber"],
-        keep="first"
-    ).copy()
-
-    # ------------------------------------------------------
-    # PREPARE DATABASE COLUMNS
-    # ------------------------------------------------------
-
-    result_df = bloc_df[
-        [
-            "materialNumber",
-            "Valuation Type",
-            "Item Price"
-        ]
-    ].copy()
-
-    result_df = result_df.rename(
-        columns={
-            "Valuation Type": "valuationType",
-            "Item Price": "itemPrice"
-        }
-    )
-
-    result_df = result_df.reset_index(drop=True)
-
-    statistics = {
-        "original_records": original_count,
-        "bloc_records": int(bloc_mask.sum()),
-        "unique_materials": len(result_df),
-        "duplicate_materials": duplicate_count
-    }
-
-    return result_df, statistics
-
-
-# ==========================================================
-# 18. MATERIAL PRICE DATABASE STORAGE
-# ==========================================================
-
-def save_material_prices_to_postgresql(price_df):
-
-    """
-    Atomically replace material_price and synchronize
-    material_overview in one database transaction.
-
-    The previous tables remain available if the
-    operation fails.
-    """
-
-    if price_df.empty:
-
-        raise ValueError(
-            "No material prices available to save."
-        )
-
-    staging_table = (
-        "_staging_material_price_"
-        + uuid.uuid4().hex[:12]
-    )
-
-    staging_created = False
-
-    try:
-
-        with engine.begin() as conn:
-
-            conn.execute(text(f"""
-                CREATE TABLE
-                {quote_identifier(staging_table)}
-                (
-                    _scef_row_id BIGINT
-                    GENERATED ALWAYS AS IDENTITY
-                    PRIMARY KEY,
-
-                    "materialNumber" TEXT,
-
-                    "valuationType" TEXT,
-
-                    "itemPrice" TEXT
-                )
-            """))
-
-        staging_created = True
-
-        copy_dataframe_to_postgresql(
-            price_df,
-            staging_table
-        )
-
-        with engine.begin() as conn:
-
-            conn.execute(text("""
-                SELECT pg_advisory_xact_lock(
-                    hashtext('scef_material_price')
-                )
-            """))
-
-            conn.execute(text("""
-                SELECT pg_advisory_xact_lock(
-                    hashtext('material_overview')
-                )
-            """))
-
-            conn.execute(text("""
-                DROP TABLE IF EXISTS material_price
-            """))
-
-            conn.execute(text(f"""
-                ALTER TABLE
-                {quote_identifier(staging_table)}
-                RENAME TO material_price
-            """))
-
-            conn.execute(text("""
-                CREATE INDEX IF NOT EXISTS
-                idx_material_price_number
-                ON material_price ("materialNumber")
-            """))
-
-            # Update existing Material Overview immediately.
-            synchronize_material_prices(conn)
-
-            conn.execute(
-                text("""
-                    INSERT INTO refresh_history (
-                        table_name,
-                        refresh_time,
-                        total_records,
-                        pages_fetched,
-                        extraction_complete
-                    )
-                    VALUES (
-                        'material_price',
-                        :refresh_time,
-                        :total_records,
-                        1,
-                        TRUE
-                    )
-                """),
-                {
-                    "refresh_time": datetime.now(
-                        timezone.utc
-                    ),
-                    "total_records": len(price_df)
-                }
-            )
-
-        return len(price_df)
-
-    except Exception:
-
-        if staging_created:
-
-            try:
-
-                with engine.begin() as conn:
-
-                    conn.execute(text(f"""
-                        DROP TABLE IF EXISTS
-                        {quote_identifier(staging_table)}
-                    """))
-
-            except Exception:
-
-                logging.exception(
-                    "Failed to remove material price staging table"
-                )
-
-        raise
-
-
-# ==========================================================
-# 19. SYNCHRONIZE MATERIAL PRICES
-# ==========================================================
-
-def synchronize_material_prices(conn):
-
-    """
-    Add and populate 'Unit price' in Material Overview.
-
-    This function uses the same SQL transaction
-    supplied by the caller.
-    """
-
-    material_exists = conn.execute(
-        text("""
-            SELECT to_regclass(
-                'public.material_overview'
-            )
-        """)
-    ).scalar()
-
-    price_exists = conn.execute(
-        text("""
-            SELECT to_regclass(
-                'public.material_price'
-            )
-        """)
-    ).scalar()
-
-    if not material_exists or not price_exists:
-        return 0
-
-    material_columns = [
-        col["name"]
-        for col in inspect(conn).get_columns(
-            "material_overview"
-        )
-    ]
-
-    if "materialNumber" not in material_columns:
-
-        logging.warning(
-            "materialNumber column not found "
-            "in Material Overview."
-        )
-
-        return 0
-
-    # ------------------------------------------------------
-    # CREATE UNIT PRICE COLUMN
-    # ------------------------------------------------------
-
-    conn.execute(text("""
-        ALTER TABLE material_overview
-        ADD COLUMN IF NOT EXISTS "Unit price" TEXT
-    """))
-
-    # ------------------------------------------------------
-    # RESET OLD PRICES
-    # ------------------------------------------------------
-
-    conn.execute(text("""
-        UPDATE material_overview
-        SET "Unit price" = NULL
-        WHERE "Unit price" IS NOT NULL
-    """))
-
-    # ------------------------------------------------------
-    # UPDATE PRICES USING MATERIAL NUMBER
-    # ------------------------------------------------------
-
-    query = text("""
-        UPDATE material_overview AS m
-
-        SET "Unit price" = p."itemPrice"
-
-        FROM material_price AS p
-
-        WHERE
-            TRIM(
-                REGEXP_REPLACE(
-                    CAST(m."materialNumber" AS TEXT),
-                    '\\.0+$',
-                    ''
-                )
-            )
-            =
-            p."materialNumber"
-    """)
-
-    result = conn.execute(query)
-
-    return result.rowcount
-
-
-# ==========================================================
-# 20. API REQUEST WITH ADAPTIVE BATCH SIZE
+# 16. API REQUEST WITH ADAPTIVE BATCH SIZE
 # ==========================================================
 
 def fetch_api_page(
@@ -1339,7 +895,6 @@ def fetch_api_page(
             api_total = extract_api_total(data)
 
             if not isinstance(items, list):
-
                 raise ValueError(
                     "Invalid API records."
                 )
@@ -1415,7 +970,7 @@ def fetch_api_page(
 
 
 # ==========================================================
-# 21. API EXTRACTION TO POSTGRESQL
+# 17. API EXTRACTION TO POSTGRESQL
 # ==========================================================
 
 def fetch_and_save_to_postgresql(
@@ -1567,18 +1122,6 @@ def fetch_and_save_to_postgresql(
                             "Reserved column name conflict."
                         )
 
-                    # Unit price is derived from Material Price.
-                    # It must not be taken from the API response.
-                    if table_name == "material_overview":
-
-                        if "Unit price" in all_columns:
-
-                            batch_df = batch_df.drop(
-                                columns=["Unit price"]
-                            )
-
-                            all_columns = list(batch_df.columns)
-
                     column_definitions = ", ".join(
                         f"{quote_identifier(col)} TEXT"
                         for col in all_columns
@@ -1602,13 +1145,6 @@ def fetch_and_save_to_postgresql(
                 # ------------------------------------------
                 # ADD NEW COLUMNS
                 # ------------------------------------------
-
-                if table_name == "material_overview":
-
-                    batch_df = batch_df.drop(
-                        columns=["Unit price"],
-                        errors="ignore"
-                    )
 
                 new_columns = [
                     col
@@ -1783,14 +1319,6 @@ def fetch_and_save_to_postgresql(
                 {"table_name": table_name}
             )
 
-            if table_name == "material_overview":
-
-                conn.execute(text("""
-                    SELECT pg_advisory_xact_lock(
-                        hashtext('scef_material_price')
-                    )
-                """))
-
             conn.execute(text(f"""
                 DROP TABLE IF EXISTS
                 {quote_identifier(table_name)}
@@ -1802,14 +1330,6 @@ def fetch_and_save_to_postgresql(
                 RENAME TO
                 {quote_identifier(table_name)}
             """))
-
-            # ----------------------------------------------
-            # AUTOMATIC MATERIAL PRICE SYNCHRONIZATION
-            # ----------------------------------------------
-
-            if table_name == "material_overview":
-
-                synchronize_material_prices(conn)
 
             conn.execute(
                 text("""
@@ -1874,7 +1394,7 @@ def fetch_and_save_to_postgresql(
 
 
 # ==========================================================
-# 22. CSV EXPORT
+# 18. CSV EXPORT
 # ==========================================================
 
 def export_database_to_csv(
@@ -1952,445 +1472,213 @@ def export_database_to_csv(
 
 
 # ==========================================================
-# 23. NAVIGATION
+# 19. NAVIGATION
 # ==========================================================
-
-NAVIGATION_TABS = [
-    "Tracking WO",
-    "Material Overview",
-    "Material Price",
-    "MRP Review"
-]
 
 active_tab = st.segmented_control(
     "Navigation Tabs",
-    NAVIGATION_TABS,
+    [
+        "Tracking WO",
+        "Material Overview",
+        "MRP Review"
+    ],
     default="Tracking WO"
 )
 
 if active_tab is None:
     active_tab = "Tracking WO"
 
+cfg = CONFIG[active_tab]
+
+st.header(cfg["title"])
+
 
 # ==========================================================
-# 24. MATERIAL PRICE TAB
+# 20. ACTIVE API CONFIGURATION
 # ==========================================================
 
-if active_tab == "Material Price":
+api_url = cfg["endpoint"]
+origin_url = ORIGIN_URL
+country = COUNTRY
+table_name = cfg["table"]
 
-    st.header("💰 Material Price Management")
+auth_token = get_api_token(cfg)
 
-    st.info(
-        "Upload an Excel file containing Material Number, "
-        "Valuation Type and Item Price. "
-        "Only BLOC-* valuation types will be imported."
-    )
 
-    # ------------------------------------------------------
-    # UPLOAD EXCEL
-    # ------------------------------------------------------
+# ==========================================================
+# 21. SIDEBAR
+# ==========================================================
 
-    st.subheader("Import Material Prices")
+with st.sidebar:
 
-    uploaded_price_file = st.file_uploader(
-        "Upload Material Price Excel File",
-        type=["xlsx"],
-        key="material_price_upload"
-    )
+    st.header("Refresh Data")
 
-    if uploaded_price_file is not None:
+    st.subheader("API Authentication")
 
-        try:
+    if auth_token:
 
-            with st.spinner(
-                "Reading and filtering material prices..."
-            ):
-
-                price_df, price_stats = (
-                    process_material_price_excel(
-                        uploaded_price_file
-                    )
-                )
-
-            st.success(
-                "Excel file processed successfully."
-            )
-
-            # ------------------------------------------------
-            # IMPORT STATISTICS
-            # ------------------------------------------------
-
-            col1, col2, col3, col4 = st.columns(4)
-
-            col1.metric(
-                "Original Records",
-                f"{price_stats['original_records']:,}"
-            )
-
-            col2.metric(
-                "BLOC Records",
-                f"{price_stats['bloc_records']:,}"
-            )
-
-            col3.metric(
-                "Unique Materials",
-                f"{price_stats['unique_materials']:,}"
-            )
-
-            col4.metric(
-                "Duplicate Materials",
-                f"{price_stats['duplicate_materials']:,}"
-            )
-
-            if price_stats["duplicate_materials"] > 0:
-
-                st.warning(
-                    "Some materials have multiple BLOC "
-                    "valuation types. The first occurrence "
-                    "in the Excel file will be used."
-                )
-
-            # ------------------------------------------------
-            # PREVIEW IMPORT DATA
-            # ------------------------------------------------
-
-            st.subheader("Filtered Material Prices Preview")
-
-            st.dataframe(
-                price_df.head(1000),
-                use_container_width=True,
-                hide_index=True,
-                height=450
-            )
-
-            st.caption(
-                "Showing up to 1,000 records. "
-                "All filtered records will be imported."
-            )
-
-            # ------------------------------------------------
-            # SAVE TO POSTGRESQL
-            # ------------------------------------------------
-
-            if st.button(
-                "💾 Save Material Prices to PostgreSQL",
-                type="primary",
-                use_container_width=True
-            ):
-
-                try:
-
-                    with st.spinner(
-                        "Saving prices and updating "
-                        "Material Overview..."
-                    ):
-
-                        saved_count = (
-                            save_material_prices_to_postgresql(
-                                price_df
-                            )
-                        )
-
-                    st.success(
-                        f"{saved_count:,} material prices "
-                        "saved successfully."
-                    )
-
-                    st.success(
-                        "Material Overview price "
-                        "synchronization completed."
-                    )
-
-                except Exception as error:
-
-                    st.error(
-                        f"Material price import failed: {error}"
-                    )
-
-                    st.info(
-                        "Previously saved database records "
-                        "were preserved."
-                    )
-
-        except Exception as error:
-
-            st.error(
-                f"Unable to process Excel file: {error}"
-            )
-
-    st.divider()
-
-    # ------------------------------------------------------
-    # MATERIAL PRICE DATABASE INFORMATION
-    # ------------------------------------------------------
-
-    st.subheader("Saved Material Prices")
-
-    if table_exists("material_price"):
-
-        saved_prices = count_database_records(
-            "material_price"
-        )
-
-        st.metric(
-            "Materials with BLOC Prices",
-            f"{saved_prices:,}"
-        )
-
-        last_price_refresh = get_last_refresh(
-            "material_price"
-        )
-
-        if last_price_refresh:
-
-            st.caption(
-                "Last successful price import (UTC): "
-                f"{last_price_refresh[0]}"
-            )
+        st.success("Bearer Token Configured")
 
     else:
 
-        st.warning(
-            "No material price database found. "
-            "Upload an Excel file to initialize it."
-        )
-
-
-# ==========================================================
-# 25. STANDARD API TABS
-# ==========================================================
-
-else:
-
-    cfg = CONFIG[active_tab]
-
-    st.header(cfg["title"])
-
-    api_url = cfg["endpoint"]
-    origin_url = ORIGIN_URL
-    country = COUNTRY
-    table_name = cfg["table"]
-
-    auth_token = get_api_token(cfg)
-
-    # ======================================================
-    # 26. SIDEBAR
-    # ======================================================
-
-    with st.sidebar:
-
-        st.header("Refresh Data")
-
-        st.subheader("API Authentication")
-
-        if auth_token:
-
-            st.success("Bearer Token Configured")
-
-        else:
-
-            st.error("Bearer Token Not Configured")
-
-            st.caption(
-                f"Configure {cfg['token_secret']} "
-                "in Streamlit Secrets."
-            )
-
-        st.divider()
-
-        apply_filter = st.checkbox(
-            "Apply Default Filter",
-            value=False,
-            disabled=cfg["default_filter"] is None,
-            key=f"filter_{active_tab}"
-        )
-
-        batch_size = st.number_input(
-            "Rows per API Call",
-            min_value=100,
-            max_value=cfg["max_batch_size"],
-            value=cfg["default_batch_size"],
-            step=100,
-            key=f"batch_{active_tab}"
-        )
-
-        if active_tab == "Tracking WO":
-
-            st.caption(
-                "Tracking WO allows requests up to 10,000 "
-                "records. The application automatically "
-                "reduces batch size if the API times out."
-            )
-
-        max_pages = st.number_input(
-            "Max Pages (0 = All)",
-            min_value=0,
-            max_value=100000,
-            value=0,
-            step=1,
-            key=f"pages_{active_tab}"
-        )
-
-        delay_sec = st.slider(
-            "Delay Between Calls (sec)",
-            min_value=0.0,
-            max_value=3.0,
-            value=0.2,
-            step=0.1,
-            key=f"delay_{active_tab}"
-        )
-
-        refresh_data = st.button(
-            cfg["button"],
-            type="primary",
-            use_container_width=True,
-            disabled=not bool(auth_token),
-            key=f"refresh_{active_tab}"
-        )
-
-        st.divider()
-
-        st.subheader("Database Information")
-
-        st.metric(
-            "Database Size",
-            f"{get_database_size():.2f} MB"
-        )
-
-        st.caption("Database: Shared PostgreSQL")
+        st.error("Bearer Token Not Configured")
 
         st.caption(
-            "Saved records remain available without "
-            "a SCEF Bearer Token."
+            f"Configure {cfg['token_secret']} "
+            "in Streamlit Secrets."
         )
 
-        if active_tab == "Material Overview":
+    st.divider()
 
-            st.divider()
+    apply_filter = st.checkbox(
+        "Apply Default Filter",
+        value=False,
+        disabled=cfg["default_filter"] is None,
+        key=f"filter_{active_tab}"
+    )
 
-            st.subheader("Material Price Integration")
+    batch_size = st.number_input(
+        "Rows per API Call",
+        min_value=100,
+        max_value=cfg["max_batch_size"],
+        value=cfg["default_batch_size"],
+        step=100,
+        key=f"batch_{active_tab}"
+    )
 
-            if table_exists("material_price"):
+    if active_tab == "Tracking WO":
 
-                price_count = count_database_records(
-                    "material_price"
+        st.caption(
+            "Tracking WO allows requests up to 10,000 "
+            "records. The application automatically "
+            "reduces batch size if the API times out."
+        )
+
+    max_pages = st.number_input(
+        "Max Pages (0 = All)",
+        min_value=0,
+        max_value=100000,
+        value=0,
+        step=1,
+        key=f"pages_{active_tab}"
+    )
+
+    delay_sec = st.slider(
+        "Delay Between Calls (sec)",
+        min_value=0.0,
+        max_value=3.0,
+        value=0.2,
+        step=0.1,
+        key=f"delay_{active_tab}"
+    )
+
+    refresh_data = st.button(
+        cfg["button"],
+        type="primary",
+        use_container_width=True,
+        disabled=not bool(auth_token),
+        key=f"refresh_{active_tab}"
+    )
+
+    st.divider()
+
+    st.subheader("Database Information")
+
+    st.metric(
+        "Database Size",
+        f"{get_database_size():.2f} MB"
+    )
+
+    st.caption("Database: Shared PostgreSQL")
+
+    st.caption(
+        "Saved records remain available without "
+        "a SCEF Bearer Token."
+    )
+
+
+# ==========================================================
+# 22. REFRESH DATABASE
+# ==========================================================
+
+if refresh_data:
+
+    if not auth_token:
+
+        st.error("Bearer Token not configured.")
+
+    else:
+
+        filters = []
+
+        if apply_filter and cfg["default_filter"]:
+            filters = [cfg["default_filter"]]
+
+        headers = build_headers(
+            token=auth_token,
+            origin=origin_url
+        )
+
+        try:
+
+            with st.spinner("Extracting SCEF records..."):
+
+                total_saved = fetch_and_save_to_postgresql(
+                    url=api_url,
+                    headers=headers,
+                    country=country,
+                    filters=filters,
+                    page_size=int(batch_size),
+                    page_limit=int(max_pages),
+                    delay=delay_sec,
+                    table_name=table_name
                 )
 
-                st.success(
-                    f"{price_count:,} BLOC material prices "
-                    "available."
+            st.success(
+                f"{total_saved:,} records successfully "
+                "saved to PostgreSQL."
+            )
+
+        except requests.exceptions.HTTPError as error:
+
+            status_code = (
+                error.response.status_code
+                if error.response is not None
+                else None
+            )
+
+            if status_code in (401, 403):
+
+                st.error(
+                    "Authentication failed. "
+                    "Check the Bearer Token."
                 )
 
             else:
 
-                st.warning(
-                    "No material prices imported."
+                st.error(
+                    f"API request failed. "
+                    f"HTTP status: {status_code}"
                 )
 
-    # ======================================================
-    # 27. REFRESH DATABASE
-    # ======================================================
-
-    if refresh_data:
-
-        if not auth_token:
-
-            st.error("Bearer Token not configured.")
-
-        else:
-
-            filters = []
-
-            if apply_filter and cfg["default_filter"]:
-                filters = [cfg["default_filter"]]
-
-            headers = build_headers(
-                token=auth_token,
-                origin=origin_url
+            st.info(
+                "Previously saved records were preserved."
             )
 
-            try:
+        except Exception as error:
 
-                with st.spinner(
-                    "Extracting SCEF records..."
-                ):
+            st.error(
+                f"Extraction failed: {error}"
+            )
 
-                    total_saved = (
-                        fetch_and_save_to_postgresql(
-                            url=api_url,
-                            headers=headers,
-                            country=country,
-                            filters=filters,
-                            page_size=int(batch_size),
-                            page_limit=int(max_pages),
-                            delay=delay_sec,
-                            table_name=table_name
-                        )
-                    )
-
-                st.success(
-                    f"{total_saved:,} records successfully "
-                    "saved to PostgreSQL."
-                )
-
-                if active_tab == "Material Overview":
-
-                    if table_exists("material_price"):
-
-                        st.success(
-                            "Material prices automatically "
-                            "synchronized."
-                        )
-
-            except requests.exceptions.HTTPError as error:
-
-                status_code = (
-                    error.response.status_code
-                    if error.response is not None
-                    else None
-                )
-
-                if status_code in (401, 403):
-
-                    st.error(
-                        "Authentication failed. "
-                        "Check the Bearer Token."
-                    )
-
-                else:
-
-                    st.error(
-                        f"API request failed. "
-                        f"HTTP status: {status_code}"
-                    )
-
-                st.info(
-                    "Previously saved records were preserved."
-                )
-
-            except Exception as error:
-
-                st.error(
-                    f"Extraction failed: {error}"
-                )
-
-                st.info(
-                    "Previously saved records were preserved."
-                )
+            st.info(
+                "Previously saved records were preserved."
+            )
 
 
 # ==========================================================
-# 28. DATABASE OVERVIEW
+# 23. DATABASE OVERVIEW
 # ==========================================================
-
-if active_tab == "Material Price":
-
-    table_name = "material_price"
-
-else:
-
-    table_name = CONFIG[active_tab]["table"]
-
 
 if table_exists(table_name):
 
@@ -2411,7 +1699,7 @@ if table_exists(table_name):
         )
 
     # ======================================================
-    # 29. SEARCH AND FILTER
+    # 24. SEARCH AND FILTER
     # ======================================================
 
     st.subheader("Search Database")
@@ -2435,9 +1723,7 @@ if table_exists(table_name):
 
         if active_tab == "MRP Review":
 
-            options = get_recommendation_options(
-                table_name
-            )
+            options = get_recommendation_options(table_name)
 
             recommendation = st.selectbox(
                 "Recommendation",
@@ -2446,7 +1732,7 @@ if table_exists(table_name):
             )
 
     # ======================================================
-    # 30. FILTERED RECORD COUNT
+    # 25. FILTERED RECORD COUNT
     # ======================================================
 
     filtered_count = count_database_records(
@@ -2458,7 +1744,7 @@ if table_exists(table_name):
     columns = get_table_columns(table_name)
 
     # ======================================================
-    # 31. KPI METRICS
+    # 26. KPI METRICS
     # ======================================================
 
     col1, col2, col3 = st.columns(3)
@@ -2480,60 +1766,10 @@ if table_exists(table_name):
         )
     )
 
-    # ======================================================
-    # 32. MATERIAL PRICE COVERAGE
-    # ======================================================
-
-    if active_tab == "Material Overview":
-
-        if "Unit price" in columns:
-
-            with engine.connect() as conn:
-
-                matched_prices = conn.execute(
-                    text("""
-                        SELECT COUNT(*)
-                        FROM material_overview
-                        WHERE "Unit price" IS NOT NULL
-                          AND TRIM("Unit price") <> ''
-                    """)
-                ).scalar()
-
-            coverage = (
-                matched_prices / total_records * 100
-                if total_records > 0
-                else 0
-            )
-
-            col1, col2, col3 = st.columns(3)
-
-            col1.metric(
-                "Materials with Price",
-                f"{matched_prices:,}"
-            )
-
-            col2.metric(
-                "Materials without Price",
-                f"{total_records - matched_prices:,}"
-            )
-
-            col3.metric(
-                "Price Coverage",
-                f"{coverage:.1f}%"
-            )
-
-        else:
-
-            st.info(
-                "Unit price information is not yet "
-                "available. Import the Material Price "
-                "Excel file to populate prices."
-            )
-
     st.divider()
 
     # ======================================================
-    # 33. DATABASE PAGINATION
+    # 27. DATABASE PAGINATION
     # ======================================================
 
     st.subheader("Database Records")
@@ -2583,34 +1819,6 @@ if table_exists(table_name):
         errors="ignore"
     )
 
-    # ------------------------------------------------------
-    # DISPLAY UNIT PRICE NEAR MATERIAL NUMBER
-    # ------------------------------------------------------
-
-    if active_tab == "Material Overview":
-
-        if (
-            "materialNumber" in page_df.columns
-            and "Unit price" in page_df.columns
-        ):
-
-            ordered_columns = list(page_df.columns)
-
-            ordered_columns.remove("Unit price")
-
-            material_index = ordered_columns.index(
-                "materialNumber"
-            )
-
-            ordered_columns.insert(
-                material_index + 1,
-                "Unit price"
-            )
-
-            page_df = page_df[
-                ordered_columns
-            ]
-
     st.caption(
         f"Page {page_number:,} of {total_pages:,} | "
         f"{filtered_count:,} matching records"
@@ -2624,7 +1832,7 @@ if table_exists(table_name):
     )
 
     # ======================================================
-    # 34. CSV EXPORT
+    # 28. CSV EXPORT
     # ======================================================
 
     st.divider()
@@ -2640,9 +1848,7 @@ if table_exists(table_name):
 
         try:
 
-            with st.spinner(
-                "Preparing CSV export..."
-            ):
+            with st.spinner("Preparing CSV export..."):
 
                 csv_path = export_database_to_csv(
                     table_name=table_name,
@@ -2650,16 +1856,13 @@ if table_exists(table_name):
                     recommendation=recommendation
                 )
 
-                old_path = st.session_state.get(
-                    export_key
-                )
+                old_path = st.session_state.get(export_key)
 
                 if (
                     old_path
                     and old_path != csv_path
                     and os.path.exists(old_path)
                 ):
-
                     os.remove(old_path)
 
                 st.session_state[export_key] = csv_path
@@ -2671,9 +1874,7 @@ if table_exists(table_name):
                     recommendation
                 )
 
-            st.success(
-                "CSV export prepared successfully."
-            )
+            st.success("CSV export prepared successfully.")
 
         except Exception as error:
 
@@ -2730,16 +1931,7 @@ else:
         "No saved database records found."
     )
 
-    if active_tab == "Material Price":
-
-        st.info(
-            "Upload a Material Price Excel file "
-            "and save it to PostgreSQL."
-        )
-
-    else:
-
-        st.info(
-            "Configure the appropriate Bearer Token "
-            "in Streamlit Secrets and refresh the dataset."
-        )
+    st.info(
+        "Configure the appropriate Bearer Token "
+        "in Streamlit Secrets and refresh the dataset."
+    )
