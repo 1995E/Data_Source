@@ -1379,7 +1379,9 @@ def build_material_export_payload():
             selected = [
                 "At stock mini",
                 "Missing",
-                "OK"
+                "OK",
+                "Non-stocked",
+                "Unknown MRP type"
             ]
 
         current_filters.append({
