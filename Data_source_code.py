@@ -3007,6 +3007,77 @@ if refresh_data:
             "remain available."
         )
 
+
+# ==========================================================
+# 33. DATASET OVERVIEW
+# ==========================================================
+
+if table_exists(table_name):
+
+    total_records = count_database_records(
+        table_name
+    )
+
+    columns = get_table_columns(
+        table_name
+    )
+
+    last_refresh = get_last_refresh(
+        table_name
+    )
+
+    render_section(
+        "Executive Overview",
+        "Live metrics from the PostgreSQL database"
+    )
+
+    kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+
+    with kpi1:
+
+        render_kpi(
+            "Total Records",
+            f"{total_records:,}",
+            "Stored in PostgreSQL"
+        )
+
+    with kpi2:
+
+        render_kpi(
+            "Data Columns",
+            len([
+                c for c in columns
+                if c != "_scef_row_id"
+            ]),
+            "Available attributes"
+        )
+
+    with kpi3:
+
+        render_kpi(
+            "Database Storage",
+            f"{get_database_size():.2f} MB",
+            "Total PostgreSQL size"
+        )
+
+    with kpi4:
+
+        refresh_label = (
+            last_refresh[0].strftime(
+                "%d %b %Y"
+            )
+            if last_refresh
+            else "Not available"
+        )
+
+        render_kpi(
+            "Last Refresh",
+            refresh_label,
+            "Last successful extraction"
+        )
+
+    st.write("")
+
     # ======================================================
     # 34. SEARCH AND FILTER PANEL
     # ======================================================
