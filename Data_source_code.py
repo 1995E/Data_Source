@@ -5,7 +5,6 @@ import json
 import time
 import uuid
 import math
-import re
 import tempfile
 import hashlib
 import logging
@@ -35,76 +34,31 @@ st.title("📊 SCEF Data Extractor")
 
 
 # ==========================================================
-# 2. CONSTANTS
+# 2. DATABASE CONFIGURATION
 # ==========================================================
 
-PAGE_SIZE = 1000
-CSV_BATCH_SIZE = 5000
-DB_INSERT_BATCH_SIZE = 500
-MATERIAL_PRICE_CHUNK_SIZE = 5000
-
-API_CONNECT_TIMEOUT = 20
-API_READ_TIMEOUT = 180
-EXPORT_READ_TIMEOUT = 600
-
-MAX_API_RETRIES = 3
-MIN_API_BATCH_SIZE = 100
-
-MAX_TRACKING_WO_BATCH_SIZE = 10000
-MAX_STANDARD_BATCH_SIZE = 100000
-
-EXPORT_MAX_ATTEMPTS = 3
-
-ORIGIN_URL = (
-    "https://azrpscefappgwst.scef.iasp.tgscloud.net"
-)
-
-API_BASE_URL = (
-    "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
-)
-
-COUNTRY = "Angola"
-
-
-# ==========================================================
-# 3. DATABASE CONFIGURATION
-# ==========================================================
-
-# Streamlit Secrets:
+# Required Streamlit Secrets:
 #
 # DATABASE_URL = "postgresql+psycopg2://..."
 #
 # SCEF_TRACKING_WO_BEARER_TOKEN = "..."
 # SCEF_MATERIAL_BEARER_TOKEN = "..."
 # SCEF_MRP_BEARER_TOKEN = "..."
-# SCEF_MATERIAL_PRICE_BEARER_TOKEN = "..."
-#
-# Optional:
-#
-# SCEF_MATERIAL_PRICE_COLUMN_TITLES = [
-#     "Material n°",
-#     "Material description",
-#     "Manufacturer name",
-#     "Manufacturer P/N",
-#     "Material group",
-#     "Valuation Type",
-#     "Material Price"
-# ]
-#
-# SCEF_MATERIAL_PRICE_FILTERS_JSON = "[]"
-#
-# requirements.txt:
-#
-# streamlit
-# pandas
-# requests
-# sqlalchemy
-# psycopg2-binary
-# openpyxl
-# xlrd
-
 
 DATABASE_URL = st.secrets["DATABASE_URL"]
+
+PAGE_SIZE = 1000
+CSV_BATCH_SIZE = 5000
+DB_INSERT_BATCH_SIZE = 500
+
+API_CONNECT_TIMEOUT = 20
+API_READ_TIMEOUT = 180
+
+MAX_API_RETRIES = 3
+MIN_API_BATCH_SIZE = 100
+
+MAX_TRACKING_WO_BATCH_SIZE = 10000
+MAX_STANDARD_BATCH_SIZE = 100000
 
 
 @st.cache_resource
@@ -126,8 +80,18 @@ engine = get_engine()
 
 
 # ==========================================================
-# 4. API CONFIGURATION
+# 3. API CONFIGURATION
 # ==========================================================
+
+ORIGIN_URL = (
+    "https://azrpscefappgwst.scef.iasp.tgscloud.net"
+)
+
+API_BASE_URL = (
+    "https://azrpscefappgwweb.scef.iasp.tgscloud.net"
+)
+
+COUNTRY = "Angola"
 
 CONFIG = {
 
@@ -144,15 +108,15 @@ CONFIG = {
 
         "button": "Refresh Tracking WO",
 
-        "token_secret": "SCEF_TRACKING_WO_BEARER_TOKEN",
+        "token_secret": (
+            "SCEF_TRACKING_WO_BEARER_TOKEN"
+        ),
 
         "default_batch_size": 2000,
 
         "max_batch_size": MAX_TRACKING_WO_BATCH_SIZE,
 
-        "default_filter": None,
-
-        "api_type": "paginated"
+        "default_filter": None
     },
 
     "Material Overview": {
@@ -168,7 +132,9 @@ CONFIG = {
 
         "button": "Refresh Materials",
 
-        "token_secret": "SCEF_MATERIAL_BEARER_TOKEN",
+        "token_secret": (
+            "SCEF_MATERIAL_BEARER_TOKEN"
+        ),
 
         "default_batch_size": 1000,
 
@@ -182,9 +148,7 @@ CONFIG = {
                 "OK"
             ],
             "currentlyShown": 100
-        },
-
-        "api_type": "paginated"
+        }
     },
 
     "MRP Review": {
@@ -200,7 +164,9 @@ CONFIG = {
 
         "button": "Refresh Planned Orders",
 
-        "token_secret": "SCEF_MRP_BEARER_TOKEN",
+        "token_secret": (
+            "SCEF_MRP_BEARER_TOKEN"
+        ),
 
         "default_batch_size": 1000,
 
@@ -210,131 +176,20 @@ CONFIG = {
             "name": "Planned Order Status",
             "selected": ["Opened"],
             "currentlyShown": 100
-        },
-
-        "api_type": "paginated"
-    },
-
-    "Material Price": {
-
-        "title": "SCEF Material Price - BLOC Valuation",
-
-        "endpoint": (
-            API_BASE_URL
-            + "/api/v1/material/availability-on-stock/export"
-        ),
-
-        "table": "material_price",
-
-        "button": "Refresh Material Prices",
-
-        "token_secret": "SCEF_MATERIAL_PRICE_BEARER_TOKEN",
-
-        "default_batch_size": 5000,
-
-        "max_batch_size": 5000,
-
-        "default_filter": None,
-
-        "api_type": "material_price_export"
+        }
     }
 }
 
 
 # ==========================================================
-# 5. MATERIAL PRICE EXPORT CONFIGURATION
+# 4. TOKEN CONFIGURATION
 # ==========================================================
 
-DEFAULT_MATERIAL_PRICE_COLUMNS = [
-    "Material n°",
-    "Material description",
-    "Manufacturer name",
-    "Manufacturer P/N",
-    "Material group",
-    "Material discipline",
-    "Unit",
-    "Criticality",
-    "Plant code",
-    "Plant",
-    "Storage bin",
-    "Valuation Type",
-    "Material Price"
-]
+def get_api_token(config):
 
+    secret_name = config["token_secret"]
 
-def get_material_price_columns():
-
-    configured = st.secrets.get(
-        "SCEF_MATERIAL_PRICE_COLUMN_TITLES",
-        DEFAULT_MATERIAL_PRICE_COLUMNS
-    )
-
-    if isinstance(configured, str):
-
-        try:
-            configured = json.loads(configured)
-
-        except json.JSONDecodeError:
-
-            configured = [
-                value.strip()
-                for value in configured.split(",")
-                if value.strip()
-            ]
-
-    if not isinstance(configured, list):
-
-        raise ValueError(
-            "SCEF_MATERIAL_PRICE_COLUMN_TITLES "
-            "must be a list."
-        )
-
-    return [
-        str(value)
-        for value in configured
-    ]
-
-
-def get_material_price_filters():
-
-    configured = st.secrets.get(
-        "SCEF_MATERIAL_PRICE_FILTERS_JSON",
-        "[]"
-    )
-
-    if isinstance(configured, str):
-
-        configured = json.loads(
-            configured
-        )
-
-    if not isinstance(configured, list):
-
-        raise ValueError(
-            "Material Price currentFilters "
-            "must be a JSON list."
-        )
-
-    return configured
-
-
-def build_material_price_payload(
-    column_titles,
-    filters
-):
-
-    return {
-        "currentFilters": filters,
-        "columnTitlesToExport": column_titles,
-        "materialPrice": True
-    }
-
-
-# ==========================================================
-# 6. TOKEN UTILITIES
-# ==========================================================
-
-def clean_token(token):
+    token = st.secrets.get(secret_name, "")
 
     if not token:
         return ""
@@ -347,32 +202,20 @@ def clean_token(token):
     return token
 
 
-def get_api_token(config):
-
-    return clean_token(
-        st.secrets.get(
-            config["token_secret"],
-            ""
-        )
-    )
-
-
 # ==========================================================
-# 7. DATABASE UTILITIES
+# 5. DATABASE UTILITIES
 # ==========================================================
 
 ALLOWED_TABLES = {
     "tracking_wo",
     "material_overview",
-    "planned_orders",
-    "material_price"
+    "planned_orders"
 }
 
 
 def validate_table_name(table_name):
 
     if table_name not in ALLOWED_TABLES:
-
         raise ValueError(
             f"Invalid database table: {table_name}"
         )
@@ -382,8 +225,6 @@ def validate_table_name(table_name):
 
 def quote_identifier(identifier):
 
-    identifier = str(identifier)
-
     return '"' + identifier.replace('"', '""') + '"'
 
 
@@ -391,9 +232,7 @@ def table_exists(table_name):
 
     validate_table_name(table_name)
 
-    return inspect(engine).has_table(
-        table_name
-    )
+    return inspect(engine).has_table(table_name)
 
 
 def get_table_columns(table_name):
@@ -404,30 +243,25 @@ def get_table_columns(table_name):
         return []
 
     return [
-        column["name"]
-        for column in inspect(engine).get_columns(
-            table_name
-        )
+        col["name"]
+        for col in inspect(engine).get_columns(table_name)
     ]
 
 
 def get_database_size():
 
+    query = text("""
+        SELECT pg_database_size(current_database())
+    """)
+
     with engine.connect() as conn:
+        size_bytes = conn.execute(query).scalar()
 
-        result = conn.execute(
-            text("""
-                SELECT pg_database_size(
-                    current_database()
-                )
-            """)
-        ).scalar()
-
-    return float(result or 0) / (1024 * 1024)
+    return float(size_bytes or 0) / (1024 * 1024)
 
 
 # ==========================================================
-# 8. INITIALIZE DATABASE
+# 6. INITIALIZE DATABASE
 # ==========================================================
 
 def initialize_database():
@@ -450,7 +284,7 @@ initialize_database()
 
 
 # ==========================================================
-# 9. REFRESH HISTORY
+# 7. REFRESH HISTORY
 # ==========================================================
 
 def get_last_refresh(table_name):
@@ -477,7 +311,7 @@ def get_last_refresh(table_name):
 
 
 # ==========================================================
-# 10. SQL FILTERING
+# 8. SQL FILTERING
 # ==========================================================
 
 def build_sql_filter(
@@ -488,9 +322,7 @@ def build_sql_filter(
 
     validate_table_name(table_name)
 
-    columns = get_table_columns(
-        table_name
-    )
+    columns = get_table_columns(table_name)
 
     conditions = []
     params = {}
@@ -511,9 +343,7 @@ def build_sql_filter(
             if col == "_scef_row_id":
                 continue
 
-            quoted_col = quote_identifier(
-                col
-            )
+            quoted_col = quote_identifier(col)
 
             search_conditions.append(
                 f"CAST({quoted_col} AS TEXT) "
@@ -523,14 +353,10 @@ def build_sql_filter(
         if search_conditions:
 
             conditions.append(
-                "("
-                + " OR ".join(search_conditions)
-                + ")"
+                "(" + " OR ".join(search_conditions) + ")"
             )
 
-            params["search"] = (
-                f"%{escaped_search}%"
-            )
+            params["search"] = f"%{escaped_search}%"
 
     if recommendation != "All":
 
@@ -542,13 +368,10 @@ def build_sql_filter(
 
         if rec_cols:
 
-            rec_col = quote_identifier(
-                rec_cols[0]
-            )
+            rec_col = quote_identifier(rec_cols[0])
 
             conditions.append(
-                f"CAST({rec_col} AS TEXT) "
-                "= :recommendation"
+                f"CAST({rec_col} AS TEXT) = :recommendation"
             )
 
             params["recommendation"] = recommendation
@@ -556,17 +379,13 @@ def build_sql_filter(
     where_clause = ""
 
     if conditions:
-
-        where_clause = (
-            " WHERE "
-            + " AND ".join(conditions)
-        )
+        where_clause = " WHERE " + " AND ".join(conditions)
 
     return where_clause, params
 
 
 # ==========================================================
-# 11. DATABASE RECORD COUNT
+# 9. DATABASE RECORD COUNT
 # ==========================================================
 
 def count_database_records(
@@ -593,17 +412,13 @@ def count_database_records(
     """)
 
     with engine.connect() as conn:
-
-        result = conn.execute(
-            query,
-            params
-        ).scalar()
+        result = conn.execute(query, params).scalar()
 
     return int(result or 0)
 
 
 # ==========================================================
-# 12. DATABASE PAGINATION
+# 10. SQL PAGINATION
 # ==========================================================
 
 def load_database_page(
@@ -617,22 +432,12 @@ def load_database_page(
     validate_table_name(table_name)
 
     if not table_exists(table_name):
-
         return pd.DataFrame()
 
-    page_number = max(
-        1,
-        int(page_number)
-    )
+    page_number = max(1, int(page_number))
+    page_size = max(1, min(int(page_size), 5000))
 
-    page_size = max(
-        1,
-        min(int(page_size), 5000)
-    )
-
-    offset = (
-        page_number - 1
-    ) * page_size
+    offset = (page_number - 1) * page_size
 
     where_clause, params = build_sql_filter(
         table_name,
@@ -662,7 +467,7 @@ def load_database_page(
 
 
 # ==========================================================
-# 13. RECOMMENDATION OPTIONS
+# 11. RECOMMENDATION OPTIONS
 # ==========================================================
 
 def get_recommendation_options(table_name):
@@ -670,12 +475,9 @@ def get_recommendation_options(table_name):
     validate_table_name(table_name)
 
     if not table_exists(table_name):
-
         return ["All"]
 
-    columns = get_table_columns(
-        table_name
-    )
+    columns = get_table_columns(table_name)
 
     rec_cols = [
         col
@@ -684,12 +486,9 @@ def get_recommendation_options(table_name):
     ]
 
     if not rec_cols:
-
         return ["All"]
 
-    rec_col = quote_identifier(
-        rec_cols[0]
-    )
+    rec_col = quote_identifier(rec_cols[0])
 
     query = text(f"""
         SELECT DISTINCT
@@ -700,10 +499,7 @@ def get_recommendation_options(table_name):
     """)
 
     with engine.connect() as conn:
-
-        rows = conn.execute(
-            query
-        ).fetchall()
+        rows = conn.execute(query).fetchall()
 
     options = [
         row[0]
@@ -715,7 +511,7 @@ def get_recommendation_options(table_name):
 
 
 # ==========================================================
-# 14. API HEADERS
+# 12. API SESSION AND AUTHENTICATION
 # ==========================================================
 
 def build_headers(token, origin):
@@ -723,28 +519,18 @@ def build_headers(token, origin):
     origin = origin.strip().rstrip("/")
 
     return {
-        "Authorization": (
-            f"Bearer {token.strip()}"
-        ),
-        "Accept": (
-            "application/json, text/plain, */*"
-        ),
+        "Authorization": f"Bearer {token.strip()}",
+        "Accept": "application/json, text/plain, */*",
         "Content-Type": "application/json",
         "Origin": origin,
         "Referer": f"{origin}/",
         "User-Agent": (
-            "Mozilla/5.0 "
-            "(Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 "
-            "(KHTML, like Gecko) "
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/131.0.0.0 Safari/537.36"
         )
     }
 
-
-# ==========================================================
-# 15. API SESSION
-# ==========================================================
 
 def create_api_session():
 
@@ -765,21 +551,14 @@ def create_api_session():
         pool_maxsize=5
     )
 
-    session.mount(
-        "https://",
-        adapter
-    )
-
-    session.mount(
-        "http://",
-        adapter
-    )
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
 
     return session
 
 
 # ==========================================================
-# 16. API RESPONSE PARSER
+# 13. API RESPONSE PARSER
 # ==========================================================
 
 def extract_api_items(data):
@@ -814,9 +593,7 @@ def extract_api_items(data):
                     "data"
                 ]:
 
-                    nested = value.get(
-                        nested_key
-                    )
+                    nested = value.get(nested_key)
 
                     if isinstance(nested, list):
                         return nested
@@ -864,17 +641,14 @@ def extract_api_total(data):
             if isinstance(value, (int, float)):
                 return int(value)
 
-            if (
-                isinstance(value, str)
-                and value.isdigit()
-            ):
+            if isinstance(value, str) and value.isdigit():
                 return int(value)
 
     return None
 
 
 # ==========================================================
-# 17. NORMALIZE DATA
+# 14. NORMALIZE API RECORDS
 # ==========================================================
 
 def normalize_api_batch(items):
@@ -897,10 +671,6 @@ def normalize_api_batch(items):
                 else (
                     None
                     if value is None
-                    or (
-                        isinstance(value, float)
-                        and math.isnan(value)
-                    )
                     else str(value)
                 )
             )
@@ -910,13 +680,28 @@ def normalize_api_batch(items):
 
 
 # ==========================================================
-# 18. POSTGRESQL COPY
+# 15. POSTGRESQL INSERT
 # ==========================================================
 
 def copy_dataframe_to_postgresql(
     df,
     table_name
 ):
+
+    """
+    Supports:
+
+    1. psycopg2:
+       cursor.copy_expert()
+
+    2. psycopg 3:
+       cursor.copy()
+
+    3. Other compatible SQLAlchemy drivers:
+       DataFrame.to_sql() fallback
+
+    Preserves SQL NULL values and literal strings.
+    """
 
     if df.empty:
         return
@@ -935,19 +720,19 @@ def copy_dataframe_to_postgresql(
 
     raw_connection = engine.raw_connection()
 
-    fallback_required = False
-
     try:
 
         cursor = raw_connection.cursor()
 
         try:
 
+            # ------------------------------------------------
+            # PSYCOPG 3
+            # ------------------------------------------------
+
             if hasattr(cursor, "copy"):
 
-                with cursor.copy(
-                    copy_sql
-                ) as copy:
+                with cursor.copy(copy_sql) as copy:
 
                     for row in df.itertuples(
                         index=False,
@@ -956,20 +741,20 @@ def copy_dataframe_to_postgresql(
 
                         copy.write_row(
                             tuple(
-                                None
-                                if value is None
-                                else str(value)
+                                None if value is None else str(value)
                                 for value in row
                             )
                         )
 
                 raw_connection.commit()
+
                 return
 
-            elif hasattr(
-                cursor,
-                "copy_expert"
-            ):
+            # ------------------------------------------------
+            # PSYCOPG2
+            # ------------------------------------------------
+
+            elif hasattr(cursor, "copy_expert"):
 
                 buffer = io.StringIO()
 
@@ -979,15 +764,18 @@ def copy_dataframe_to_postgresql(
                     lineterminator="\n"
                 )
 
+                # Use CSV mode with an explicit null marker.
+                # Quote literal values equal to the marker.
+
+                null_marker = "__SCEF_SQL_NULL__"
+
                 for row in df.itertuples(
                     index=False,
                     name=None
                 ):
 
                     writer.writerow([
-                        None
-                        if value is None
-                        else str(value)
+                        null_marker if value is None else str(value)
                         for value in row
                     ])
 
@@ -997,7 +785,7 @@ def copy_dataframe_to_postgresql(
                     f"COPY {quote_identifier(table_name)} "
                     f"({quoted_columns}) "
                     "FROM STDIN WITH "
-                    "(FORMAT CSV, NULL '')"
+                    "(FORMAT CSV, NULL '__SCEF_SQL_NULL__')"
                 )
 
                 cursor.copy_expert(
@@ -1006,12 +794,17 @@ def copy_dataframe_to_postgresql(
                 )
 
                 raw_connection.commit()
+
                 buffer.close()
+
                 return
+
+            # ------------------------------------------------
+            # FALLBACK
+            # ------------------------------------------------
 
             else:
 
-                fallback_required = True
                 raw_connection.rollback()
 
         finally:
@@ -1027,168 +820,24 @@ def copy_dataframe_to_postgresql(
 
         raw_connection.close()
 
-    if fallback_required:
-
-        with engine.begin() as conn:
-
-            df.to_sql(
-                table_name,
-                conn,
-                if_exists="append",
-                index=False,
-                chunksize=DB_INSERT_BATCH_SIZE
-            )
-
-
-# ==========================================================
-# 19. STAGING TABLE UTILITIES
-# ==========================================================
-
-def create_staging_table(
-    staging_table,
-    columns
-):
-
-    if not columns:
-
-        raise ValueError(
-            "Cannot create staging table without columns."
-        )
-
-    if "_scef_row_id" in columns:
-
-        raise ValueError(
-            "Reserved column name conflict."
-        )
-
-    if len(columns) != len(set(columns)):
-
-        raise ValueError(
-            "Duplicate column names detected."
-        )
-
-    definitions = ", ".join(
-        f"{quote_identifier(col)} TEXT"
-        for col in columns
-    )
+    # ------------------------------------------------------
+    # SQLALCHEMY FALLBACK
+    # ------------------------------------------------------
 
     with engine.begin() as conn:
 
-        conn.execute(text(f"""
-            CREATE TABLE
-            {quote_identifier(staging_table)}
-            (
-                _scef_row_id BIGINT
-                GENERATED ALWAYS AS IDENTITY
-                PRIMARY KEY,
-                {definitions}
-            )
-        """))
-
-
-def add_staging_columns(
-    staging_table,
-    new_columns
-):
-
-    if not new_columns:
-        return
-
-    with engine.begin() as conn:
-
-        for col in new_columns:
-
-            conn.execute(text(f"""
-                ALTER TABLE
-                {quote_identifier(staging_table)}
-                ADD COLUMN
-                {quote_identifier(col)} TEXT
-            """))
-
-
-def finalize_staging_table(
-    staging_table,
-    table_name,
-    total_records,
-    pages_fetched
-):
-
-    validate_table_name(table_name)
-
-    with engine.begin() as conn:
-
-        conn.execute(
-            text("""
-                SELECT pg_advisory_xact_lock(
-                    hashtext(:table_name)
-                )
-            """),
-            {"table_name": table_name}
-        )
-
-        conn.execute(text(f"""
-            DROP TABLE IF EXISTS
-            {quote_identifier(table_name)}
-        """))
-
-        conn.execute(text(f"""
-            ALTER TABLE
-            {quote_identifier(staging_table)}
-            RENAME TO
-            {quote_identifier(table_name)}
-        """))
-
-        conn.execute(
-            text("""
-                INSERT INTO refresh_history (
-                    table_name,
-                    refresh_time,
-                    total_records,
-                    pages_fetched,
-                    extraction_complete
-                )
-                VALUES (
-                    :table_name,
-                    :refresh_time,
-                    :total_records,
-                    :pages_fetched,
-                    TRUE
-                )
-            """),
-            {
-                "table_name": table_name,
-                "refresh_time": datetime.now(
-                    timezone.utc
-                ),
-                "total_records": total_records,
-                "pages_fetched": pages_fetched
-            }
-        )
-
-
-def remove_staging_table(
-    staging_table
-):
-
-    try:
-
-        with engine.begin() as conn:
-
-            conn.execute(text(f"""
-                DROP TABLE IF EXISTS
-                {quote_identifier(staging_table)}
-            """))
-
-    except Exception:
-
-        logging.exception(
-            "Failed to remove staging table %s",
-            staging_table
+        df.to_sql(
+            table_name,
+            conn,
+            if_exists="append",
+            index=False,
+            chunksize=DB_INSERT_BATCH_SIZE,
+            method=None
         )
 
 
 # ==========================================================
-# 20. ADAPTIVE PAGINATED API REQUEST
+# 16. API REQUEST WITH ADAPTIVE BATCH SIZE
 # ==========================================================
 
 def fetch_api_page(
@@ -1203,9 +852,7 @@ def fetch_api_page(
     status_placeholder
 ):
 
-    current_count = int(
-        requested_count
-    )
+    current_count = int(requested_count)
 
     min_batch_size = min(
         current_count,
@@ -1243,13 +890,14 @@ def fetch_api_page(
 
             data = response.json()
 
-            items = extract_api_items(
-                data
-            )
+            items = extract_api_items(data)
 
-            api_total = extract_api_total(
-                data
-            )
+            api_total = extract_api_total(data)
+
+            if not isinstance(items, list):
+                raise ValueError(
+                    "Invalid API records."
+                )
 
             return (
                 items,
@@ -1309,9 +957,10 @@ def fetch_api_page(
             )
 
         status_placeholder.warning(
-            "API request failed or timed out. "
+            "API request was slow or failed. "
             f"Retrying offset {offset:,} "
-            f"with {current_count:,} records. "
+            f"with {current_count:,} records "
+            f"per request. "
             f"Attempt {retry_number}/{MAX_API_RETRIES}."
         )
 
@@ -1321,7 +970,7 @@ def fetch_api_page(
 
 
 # ==========================================================
-# 21. STANDARD PAGINATED EXTRACTION
+# 17. API EXTRACTION TO POSTGRESQL
 # ==========================================================
 
 def fetch_and_save_to_postgresql(
@@ -1351,14 +1000,13 @@ def fetch_and_save_to_postgresql(
 
     all_columns = []
 
-    current_batch_size = int(
-        page_size
-    )
-
+    current_batch_size = int(page_size)
     api_total_records = None
 
     progress = st.progress(0)
+
     status = st.empty()
+
     metrics_placeholder = st.empty()
 
     start_time = time.monotonic()
@@ -1371,16 +1019,13 @@ def fetch_and_save_to_postgresql(
 
             while True:
 
-                if (
-                    page_limit > 0
-                    and pages >= page_limit
-                ):
+                if page_limit > 0 and pages >= page_limit:
                     break
 
                 status.info(
                     f"Requesting page {pages + 1:,} | "
                     f"Offset: {offset:,} | "
-                    f"Batch: {current_batch_size:,}"
+                    f"Batch size: {current_batch_size:,}"
                 )
 
                 (
@@ -1399,15 +1044,10 @@ def fetch_and_save_to_postgresql(
                     status_placeholder=status
                 )
 
-                current_batch_size = (
-                    actual_request_size
-                )
+                current_batch_size = actual_request_size
 
                 if reported_total is not None:
-
-                    api_total_records = (
-                        reported_total
-                    )
+                    api_total_records = reported_total
 
                 if not items:
 
@@ -1426,8 +1066,13 @@ def fetch_and_save_to_postgresql(
                 if len(items) > actual_request_size:
 
                     raise ValueError(
-                        "API returned more records than requested."
+                        "API returned more records than "
+                        "the requested page size."
                     )
+
+                # ------------------------------------------
+                # DETECT REPEATED PAGES
+                # ------------------------------------------
 
                 page_signature = hashlib.sha256(
                     json.dumps(
@@ -1440,35 +1085,66 @@ def fetch_and_save_to_postgresql(
 
                 if (
                     previous_page_signature is not None
-                    and page_signature
-                    == previous_page_signature
+                    and page_signature == previous_page_signature
                 ):
 
                     raise ValueError(
-                        "Repeated API page detected. "
-                        "Pagination may not be working."
+                        "API returned an identical consecutive "
+                        "page. Pagination may not be working. "
+                        "Existing database preserved."
                     )
 
-                previous_page_signature = (
-                    page_signature
-                )
+                previous_page_signature = page_signature
 
-                batch_df = normalize_api_batch(
-                    items
-                )
+                # ------------------------------------------
+                # NORMALIZE RECORDS
+                # ------------------------------------------
+
+                batch_df = normalize_api_batch(items)
+
+                # ------------------------------------------
+                # CREATE STAGING TABLE
+                # ------------------------------------------
 
                 if not staging_created:
 
-                    all_columns = list(
-                        batch_df.columns
+                    all_columns = list(batch_df.columns)
+
+                    if not all_columns:
+
+                        raise ValueError(
+                            "API returned records without columns."
+                        )
+
+                    if "_scef_row_id" in all_columns:
+
+                        raise ValueError(
+                            "Reserved column name conflict."
+                        )
+
+                    column_definitions = ", ".join(
+                        f"{quote_identifier(col)} TEXT"
+                        for col in all_columns
                     )
 
-                    create_staging_table(
-                        staging_table,
-                        all_columns
-                    )
+                    with engine.begin() as conn:
+
+                        conn.execute(text(f"""
+                            CREATE TABLE
+                            {quote_identifier(staging_table)}
+                            (
+                                _scef_row_id BIGINT
+                                GENERATED ALWAYS AS IDENTITY
+                                PRIMARY KEY,
+                                {column_definitions}
+                            )
+                        """))
 
                     staging_created = True
+
+                # ------------------------------------------
+                # ADD NEW COLUMNS
+                # ------------------------------------------
 
                 new_columns = [
                     col
@@ -1478,14 +1154,22 @@ def fetch_and_save_to_postgresql(
 
                 if new_columns:
 
-                    add_staging_columns(
-                        staging_table,
-                        new_columns
-                    )
+                    with engine.begin() as conn:
 
-                    all_columns.extend(
-                        new_columns
-                    )
+                        for col in new_columns:
+
+                            conn.execute(text(f"""
+                                ALTER TABLE
+                                {quote_identifier(staging_table)}
+                                ADD COLUMN
+                                {quote_identifier(col)} TEXT
+                            """))
+
+                    all_columns.extend(new_columns)
+
+                # ------------------------------------------
+                # INSERT DATA
+                # ------------------------------------------
 
                 batch_df = batch_df.reindex(
                     columns=all_columns
@@ -1496,12 +1180,11 @@ def fetch_and_save_to_postgresql(
                     staging_table
                 )
 
-                batch_count = len(
-                    batch_df
-                )
+                batch_count = len(batch_df)
 
                 total_records += batch_count
                 pages += 1
+
                 offset += batch_count
 
                 elapsed = max(
@@ -1509,11 +1192,17 @@ def fetch_and_save_to_postgresql(
                     0.001
                 )
 
+                records_per_second = (
+                    total_records / elapsed
+                )
+
+                # ------------------------------------------
+                # PROGRESS METRICS
+                # ------------------------------------------
+
                 with metrics_placeholder.container():
 
-                    col1, col2, col3, col4 = (
-                        st.columns(4)
-                    )
+                    col1, col2, col3, col4 = st.columns(4)
 
                     col1.metric(
                         "Records Extracted",
@@ -1532,21 +1221,26 @@ def fetch_and_save_to_postgresql(
 
                     col4.metric(
                         "Records / Second",
-                        f"{total_records / elapsed:,.1f}"
+                        f"{records_per_second:,.1f}"
                     )
 
                 status.info(
                     f"Page {pages:,} completed | "
-                    f"{total_records:,} records saved."
+                    f"{total_records:,} records saved | "
+                    f"Offset {offset:,}"
                 )
+
+                # ------------------------------------------
+                # UPDATE PROGRESS
+                # ------------------------------------------
 
                 if api_total_records is not None:
 
                     if total_records > api_total_records:
 
                         raise ValueError(
-                            "API returned more records "
-                            "than its reported total."
+                            "API returned more records than "
+                            "its reported total."
                         )
 
                     progress_value = min(
@@ -1571,9 +1265,11 @@ def fetch_and_save_to_postgresql(
                         0.99
                     )
 
-                progress.progress(
-                    progress_value
-                )
+                progress.progress(progress_value)
+
+                # ------------------------------------------
+                # CHECK COMPLETION
+                # ------------------------------------------
 
                 if (
                     api_total_records is not None
@@ -1583,8 +1279,15 @@ def fetch_and_save_to_postgresql(
                     extraction_complete = True
                     break
 
+                del batch_df
+                del items
+
                 if delay > 0:
                     time.sleep(delay)
+
+        # --------------------------------------------------
+        # VALIDATE EXTRACTION
+        # --------------------------------------------------
 
         if total_records == 0:
 
@@ -1596,23 +1299,71 @@ def fetch_and_save_to_postgresql(
         if not extraction_complete:
 
             raise ValueError(
-                "Extraction stopped before completion. "
-                "Set Max Pages to 0."
+                f"Extraction stopped after {pages:,} pages. "
+                "Existing database preserved. "
+                "Set Max Pages to 0 for a complete refresh."
             )
 
-        finalize_staging_table(
-            staging_table,
-            table_name,
-            total_records,
-            pages
-        )
+        # --------------------------------------------------
+        # ATOMIC TABLE REPLACEMENT
+        # --------------------------------------------------
+
+        with engine.begin() as conn:
+
+            conn.execute(
+                text("""
+                    SELECT pg_advisory_xact_lock(
+                        hashtext(:table_name)
+                    )
+                """),
+                {"table_name": table_name}
+            )
+
+            conn.execute(text(f"""
+                DROP TABLE IF EXISTS
+                {quote_identifier(table_name)}
+            """))
+
+            conn.execute(text(f"""
+                ALTER TABLE
+                {quote_identifier(staging_table)}
+                RENAME TO
+                {quote_identifier(table_name)}
+            """))
+
+            conn.execute(
+                text("""
+                    INSERT INTO refresh_history (
+                        table_name,
+                        refresh_time,
+                        total_records,
+                        pages_fetched,
+                        extraction_complete
+                    )
+                    VALUES (
+                        :table_name,
+                        :refresh_time,
+                        :total_records,
+                        :pages_fetched,
+                        TRUE
+                    )
+                """),
+                {
+                    "table_name": table_name,
+                    "refresh_time": datetime.now(
+                        timezone.utc
+                    ),
+                    "total_records": total_records,
+                    "pages_fetched": pages
+                }
+            )
 
         progress.progress(1.0)
 
         elapsed = time.monotonic() - start_time
 
         status.success(
-            f"Extraction completed. "
+            f"Extraction completed successfully. "
             f"{total_records:,} records saved "
             f"in {elapsed:,.1f} seconds."
         )
@@ -1623,708 +1374,27 @@ def fetch_and_save_to_postgresql(
 
         if staging_created:
 
-            remove_staging_table(
-                staging_table
-            )
+            try:
 
-        raise
+                with engine.begin() as conn:
 
+                    conn.execute(text(f"""
+                        DROP TABLE IF EXISTS
+                        {quote_identifier(staging_table)}
+                    """))
 
-# ==========================================================
-# 22. MATERIAL PRICE COLUMN DETECTION
-# ==========================================================
+            except Exception:
 
-def normalize_column_name(column):
-
-    return re.sub(
-        r"[^a-z0-9]",
-        "",
-        str(column).lower()
-    )
-
-
-def find_valuation_column(df):
-
-    candidates = {
-        "valuationtype",
-        "valuationtyp",
-        "bwtar"
-    }
-
-    for col in df.columns:
-
-        if normalize_column_name(col) in candidates:
-
-            return col
-
-    raise ValueError(
-        "Valuation Type column not found. "
-        f"Available columns: {list(df.columns)}"
-    )
-
-
-def find_price_columns(df):
-
-    candidates = {
-        "price",
-        "materialprice",
-        "standardprice",
-        "movingaverageprice",
-        "movingprice",
-        "unitprice",
-        "averageprice",
-        "valuationprice",
-        "stprs",
-        "verpr"
-    }
-
-    price_columns = []
-
-    for col in df.columns:
-
-        normalized = normalize_column_name(
-            col
-        )
-
-        if (
-            normalized in candidates
-            or normalized.endswith("price")
-        ):
-
-            price_columns.append(
-                col
-            )
-
-    return price_columns
-
-
-def validate_material_price_columns(df):
-
-    valuation_column = find_valuation_column(
-        df
-    )
-
-    price_columns = find_price_columns(
-        df
-    )
-
-    if not price_columns:
-
-        raise ValueError(
-            "No recognized Material Price column "
-            "was found in the export. "
-            f"Available columns: {list(df.columns)}"
-        )
-
-    return (
-        valuation_column,
-        price_columns
-    )
-
-
-# ==========================================================
-# 23. BLOC VALUATION FILTER
-# ==========================================================
-
-def filter_bloc_materials(df):
-
-    if df.empty:
-        return df
-
-    valuation_column = find_valuation_column(
-        df
-    )
-
-    valuation_values = (
-        df[valuation_column]
-        .astype("string")
-        .str.strip()
-        .str.upper()
-    )
-
-    mask = valuation_values.str.match(
-        r"^BLOC-",
-        na=False
-    )
-
-    return df.loc[
-        mask
-    ].copy()
-
-
-# ==========================================================
-# 24. MATERIAL PRICE POST EXPORT
-# ==========================================================
-
-def download_material_price_export(
-    url,
-    token,
-    country,
-    payload,
-    status_placeholder
-):
-
-    """
-    IMPORTANT:
-
-    The SCEF Material Price export uses POST.
-
-    Query parameter:
-        country=Angola
-
-    JSON body:
-        currentFilters
-        columnTitlesToExport
-        materialPrice=true
-    """
-
-    headers = build_headers(
-        token,
-        ORIGIN_URL
-    )
-
-    headers["Accept"] = (
-        "text/csv, "
-        "application/vnd.openxmlformats-"
-        "officedocument.spreadsheetml.sheet, "
-        "application/vnd.ms-excel, "
-        "application/json, "
-        "application/octet-stream, */*"
-    )
-
-    last_error = None
-
-    for attempt in range(
-        1,
-        EXPORT_MAX_ATTEMPTS + 1
-    ):
-
-        temp_path = None
-
-        try:
-
-            status_placeholder.info(
-                "Requesting Material Price export "
-                "using POST. "
-                f"Attempt {attempt}/"
-                f"{EXPORT_MAX_ATTEMPTS}."
-            )
-
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                suffix=".download",
-                delete=False
-            ) as temp:
-
-                temp_path = temp.name
-
-            with create_api_session() as session:
-
-                with session.post(
-                    url,
-                    headers=headers,
-                    params={
-                        "country": country
-                    },
-                    json=payload,
-                    timeout=(
-                        API_CONNECT_TIMEOUT,
-                        EXPORT_READ_TIMEOUT
-                    ),
-                    stream=True
-                ) as response:
-
-                    response.raise_for_status()
-
-                    content_type = (
-                        response.headers.get(
-                            "Content-Type",
-                            ""
-                        ).lower()
-                    )
-
-                    with open(
-                        temp_path,
-                        "wb"
-                    ) as output:
-
-                        for chunk in response.iter_content(
-                            chunk_size=1024 * 1024
-                        ):
-
-                            if chunk:
-                                output.write(chunk)
-
-            if os.path.getsize(temp_path) == 0:
-
-                raise ValueError(
-                    "Export returned an empty file."
-                )
-
-            with open(
-                temp_path,
-                "rb"
-            ) as file:
-
-                signature = file.read(8)
-
-            if signature.startswith(
-                b"PK\x03\x04"
-            ):
-
-                return (
-                    temp_path,
-                    "xlsx"
-                )
-
-            if signature.startswith(
-                b"\xd0\xcf\x11\xe0"
-            ):
-
-                return (
-                    temp_path,
-                    "xls"
-                )
-
-            if (
-                "json" in content_type
-                or signature.lstrip().startswith(
-                    (b"{", b"[")
-                )
-            ):
-
-                return (
-                    temp_path,
-                    "json"
-                )
-
-            return (
-                temp_path,
-                "csv"
-            )
-
-        except requests.exceptions.HTTPError as error:
-
-            last_error = error
-
-            status_code = (
-                error.response.status_code
-                if error.response is not None
-                else None
-            )
-
-            if status_code in (401, 403):
-                raise
-
-            if status_code not in (
-                408,
-                429,
-                500,
-                502,
-                503,
-                504
-            ):
-                raise
-
-            status_placeholder.warning(
-                f"Export returned HTTP {status_code}. "
-                "Retrying the POST request."
-            )
-
-        except (
-            requests.exceptions.Timeout,
-            requests.exceptions.ConnectionError
-        ) as error:
-
-            last_error = error
-
-            status_placeholder.warning(
-                "Export request timed out or "
-                "connection failed."
-            )
-
-        finally:
-
-            if (
-                temp_path
-                and os.path.exists(temp_path)
-            ):
-
-                # Successful downloads are returned
-                # before this cleanup is reached.
-                if last_error is not None:
-
-                    try:
-                        os.remove(temp_path)
-                    except OSError:
-                        pass
-
-        if attempt < EXPORT_MAX_ATTEMPTS:
-
-            time.sleep(
-                min(2 ** attempt, 8)
-            )
-
-    raise RuntimeError(
-        "Material Price POST export failed "
-        "after retries. Check the exact "
-        "columnTitlesToExport and currentFilters "
-        "values from the browser payload."
-    ) from last_error
-
-
-# ==========================================================
-# 25. MATERIAL PRICE FILE READER
-# ==========================================================
-
-def read_material_price_export(
-    temp_path,
-    export_format
-):
-
-    if export_format == "xlsx":
-
-        df = pd.read_excel(
-            temp_path,
-            engine="openpyxl",
-            dtype=str
-        )
-
-        return [df]
-
-    if export_format == "xls":
-
-        df = pd.read_excel(
-            temp_path,
-            dtype=str
-        )
-
-        return [df]
-
-    if export_format == "json":
-
-        with open(
-            temp_path,
-            "r",
-            encoding="utf-8-sig"
-        ) as file:
-
-            payload = json.load(file)
-
-        items = extract_api_items(
-            payload
-        )
-
-        df = pd.DataFrame(
-            items
-        )
-
-        return [
-            df.iloc[
-                start:start + MATERIAL_PRICE_CHUNK_SIZE
-            ]
-            for start in range(
-                0,
-                len(df),
-                MATERIAL_PRICE_CHUNK_SIZE
-            )
-        ]
-
-    with open(
-        temp_path,
-        "r",
-        encoding="utf-8-sig",
-        errors="replace"
-    ) as sample_file:
-
-        sample = sample_file.read(
-            65536
-        )
-
-    try:
-
-        dialect = csv.Sniffer().sniff(
-            sample,
-            delimiters=",;\t|"
-        )
-
-        separator = dialect.delimiter
-
-    except csv.Error:
-
-        separator = ","
-
-    return pd.read_csv(
-        temp_path,
-        encoding="utf-8-sig",
-        sep=separator,
-        dtype=str,
-        chunksize=MATERIAL_PRICE_CHUNK_SIZE,
-        keep_default_na=False,
-        on_bad_lines="error"
-    )
-
-
-# ==========================================================
-# 26. MATERIAL PRICE DATABASE SAVE
-# ==========================================================
-
-def save_material_price_batches(
-    data_iterator
-):
-
-    table_name = "material_price"
-
-    staging_table = (
-        f"_staging_material_price_"
-        f"{uuid.uuid4().hex[:12]}"
-    )
-
-    staging_created = False
-
-    total_source_records = 0
-    total_bloc_records = 0
-    batches_processed = 0
-
-    all_columns = []
-
-    progress = st.progress(0)
-    status = st.empty()
-    metrics_placeholder = st.empty()
-
-    start_time = time.monotonic()
-
-    try:
-
-        for source_df in data_iterator:
-
-            if source_df.empty:
-                continue
-
-            total_source_records += len(
-                source_df
-            )
-
-            validate_material_price_columns(
-                source_df
-            )
-
-            bloc_df = filter_bloc_materials(
-                source_df
-            )
-
-            batches_processed += 1
-
-            if bloc_df.empty:
-                continue
-
-            bloc_df = normalize_api_batch(
-                bloc_df.to_dict("records")
-            )
-
-            if not staging_created:
-
-                all_columns = list(
-                    bloc_df.columns
-                )
-
-                create_staging_table(
-                    staging_table,
-                    all_columns
-                )
-
-                staging_created = True
-
-            new_columns = [
-                col
-                for col in bloc_df.columns
-                if col not in all_columns
-            ]
-
-            if new_columns:
-
-                add_staging_columns(
-                    staging_table,
-                    new_columns
-                )
-
-                all_columns.extend(
-                    new_columns
-                )
-
-            bloc_df = bloc_df.reindex(
-                columns=all_columns
-            )
-
-            for start in range(
-                0,
-                len(bloc_df),
-                DB_INSERT_BATCH_SIZE
-            ):
-
-                insert_batch = bloc_df.iloc[
-                    start:start + DB_INSERT_BATCH_SIZE
-                ]
-
-                copy_dataframe_to_postgresql(
-                    insert_batch,
+                logging.exception(
+                    "Failed to remove staging table %s",
                     staging_table
                 )
 
-            total_bloc_records += len(
-                bloc_df
-            )
-
-            elapsed = max(
-                time.monotonic() - start_time,
-                0.001
-            )
-
-            with metrics_placeholder.container():
-
-                col1, col2, col3, col4 = (
-                    st.columns(4)
-                )
-
-                col1.metric(
-                    "Source Records",
-                    f"{total_source_records:,}"
-                )
-
-                col2.metric(
-                    "BLOC Records",
-                    f"{total_bloc_records:,}"
-                )
-
-                col3.metric(
-                    "Batches",
-                    f"{batches_processed:,}"
-                )
-
-                col4.metric(
-                    "Records / Second",
-                    f"{total_source_records / elapsed:,.1f}"
-                )
-
-            status.info(
-                f"Processed {total_source_records:,} "
-                f"source records | "
-                f"{total_bloc_records:,} BLOC records."
-            )
-
-            progress.progress(
-                min(
-                    batches_processed
-                    / (batches_processed + 1),
-                    0.95
-                )
-            )
-
-        if total_source_records == 0:
-
-            raise ValueError(
-                "Material Price export returned no records."
-            )
-
-        if total_bloc_records == 0:
-
-            raise ValueError(
-                "No BLOC-* valuation records found."
-            )
-
-        finalize_staging_table(
-            staging_table,
-            table_name,
-            total_bloc_records,
-            batches_processed
-        )
-
-        progress.progress(1.0)
-
-        status.success(
-            f"Material Price completed. "
-            f"{total_bloc_records:,} BLOC-* "
-            "records saved."
-        )
-
-        return total_bloc_records
-
-    except Exception:
-
-        if staging_created:
-
-            remove_staging_table(
-                staging_table
-            )
-
         raise
 
 
 # ==========================================================
-# 27. MATERIAL PRICE MAIN REFRESH
-# ==========================================================
-
-def refresh_material_price(
-    token,
-    column_titles,
-    filters
-):
-
-    status = st.empty()
-
-    temp_path = None
-
-    payload = build_material_price_payload(
-        column_titles=column_titles,
-        filters=filters
-    )
-
-    try:
-
-        (
-            temp_path,
-            export_format
-        ) = download_material_price_export(
-            url=CONFIG[
-                "Material Price"
-            ]["endpoint"],
-            token=token,
-            country=COUNTRY,
-            payload=payload,
-            status_placeholder=status
-        )
-
-        status.success(
-            "Material Price export downloaded. "
-            f"Format: {export_format.upper()}."
-        )
-
-        data_iterator = read_material_price_export(
-            temp_path,
-            export_format
-        )
-
-        return save_material_price_batches(
-            data_iterator
-        )
-
-    finally:
-
-        if (
-            temp_path
-            and os.path.exists(temp_path)
-        ):
-
-            try:
-                os.remove(temp_path)
-            except OSError:
-                logging.exception(
-                    "Unable to remove temporary export."
-                )
-
-
-# ==========================================================
-# 28. CSV EXPORT
+# 18. CSV EXPORT
 # ==========================================================
 
 def export_database_to_csv(
@@ -2372,26 +1442,9 @@ def export_database_to_csv(
                 params
             )
 
-            result_columns = list(
-                result.keys()
-            )
+            writer = csv.writer(temp_file)
 
-            included_indexes = [
-                index
-                for index, col in enumerate(
-                    result_columns
-                )
-                if col != "_scef_row_id"
-            ]
-
-            writer = csv.writer(
-                temp_file
-            )
-
-            writer.writerow([
-                result_columns[index]
-                for index in included_indexes
-            ])
+            writer.writerow(result.keys())
 
             while True:
 
@@ -2402,12 +1455,7 @@ def export_database_to_csv(
                 if not rows:
                     break
 
-                for row in rows:
-
-                    writer.writerow([
-                        row[index]
-                        for index in included_indexes
-                    ])
+                writer.writerows(rows)
 
         temp_file.close()
 
@@ -2424,7 +1472,7 @@ def export_database_to_csv(
 
 
 # ==========================================================
-# 29. NAVIGATION
+# 19. NAVIGATION
 # ==========================================================
 
 active_tab = st.segmented_control(
@@ -2432,67 +1480,48 @@ active_tab = st.segmented_control(
     [
         "Tracking WO",
         "Material Overview",
-        "MRP Review",
-        "Material Price"
+        "MRP Review"
     ],
     default="Tracking WO"
 )
 
 if active_tab is None:
-
     active_tab = "Tracking WO"
 
-cfg = CONFIG[
-    active_tab
-]
+cfg = CONFIG[active_tab]
 
-st.header(
-    cfg["title"]
-)
+st.header(cfg["title"])
 
 
 # ==========================================================
-# 30. ACTIVE CONFIGURATION
+# 20. ACTIVE API CONFIGURATION
 # ==========================================================
 
 api_url = cfg["endpoint"]
-
+origin_url = ORIGIN_URL
+country = COUNTRY
 table_name = cfg["table"]
 
-auth_token = get_api_token(
-    cfg
-)
-
-is_material_price = (
-    active_tab == "Material Price"
-)
+auth_token = get_api_token(cfg)
 
 
 # ==========================================================
-# 31. SIDEBAR
+# 21. SIDEBAR
 # ==========================================================
 
 with st.sidebar:
 
-    st.header(
-        "Refresh Data"
-    )
+    st.header("Refresh Data")
 
-    st.subheader(
-        "API Authentication"
-    )
+    st.subheader("API Authentication")
 
     if auth_token:
 
-        st.success(
-            "Bearer Token Configured"
-        )
+        st.success("Bearer Token Configured")
 
     else:
 
-        st.error(
-            "Bearer Token Not Configured"
-        )
+        st.error("Bearer Token Not Configured")
 
         st.caption(
             f"Configure {cfg['token_secret']} "
@@ -2501,112 +1530,47 @@ with st.sidebar:
 
     st.divider()
 
-    if is_material_price:
+    apply_filter = st.checkbox(
+        "Apply Default Filter",
+        value=False,
+        disabled=cfg["default_filter"] is None,
+        key=f"filter_{active_tab}"
+    )
 
-        st.subheader(
-            "Material Price Export"
-        )
+    batch_size = st.number_input(
+        "Rows per API Call",
+        min_value=100,
+        max_value=cfg["max_batch_size"],
+        value=cfg["default_batch_size"],
+        step=100,
+        key=f"batch_{active_tab}"
+    )
 
-        st.info(
-            "Uses POST export with "
-            "materialPrice=true."
-        )
+    if active_tab == "Tracking WO":
 
         st.caption(
-            "Only valuation types beginning "
-            "with BLOC- are retained."
+            "Tracking WO allows requests up to 10,000 "
+            "records. The application automatically "
+            "reduces batch size if the API times out."
         )
 
-        column_titles = get_material_price_columns()
+    max_pages = st.number_input(
+        "Max Pages (0 = All)",
+        min_value=0,
+        max_value=100000,
+        value=0,
+        step=1,
+        key=f"pages_{active_tab}"
+    )
 
-        filters = get_material_price_filters()
-
-        with st.expander(
-            "Export Payload Configuration"
-        ):
-
-            column_titles_text = st.text_area(
-                "Column Titles to Export (JSON)",
-                value=json.dumps(
-                    column_titles,
-                    ensure_ascii=False,
-                    indent=2
-                ),
-                height=250,
-                key="material_price_columns"
-            )
-
-            filters_text = st.text_area(
-                "Current Filters (JSON)",
-                value=json.dumps(
-                    filters,
-                    ensure_ascii=False,
-                    indent=2
-                ),
-                height=150,
-                key="material_price_filters"
-            )
-
-            st.caption(
-                "Use the exact values shown in "
-                "the SCEF browser Network payload "
-                "when available."
-            )
-
-        batch_size = 0
-        max_pages = 0
-        delay_sec = 0
-        apply_filter = False
-
-    else:
-
-        column_titles_text = "[]"
-        filters_text = "[]"
-
-        apply_filter = st.checkbox(
-            "Apply Default Filter",
-            value=False,
-            disabled=(
-                cfg["default_filter"] is None
-            ),
-            key=f"filter_{active_tab}"
-        )
-
-        batch_size = st.number_input(
-            "Rows per API Call",
-            min_value=100,
-            max_value=cfg["max_batch_size"],
-            value=cfg["default_batch_size"],
-            step=100,
-            key=f"batch_{active_tab}"
-        )
-
-        if active_tab == "Tracking WO":
-
-            st.caption(
-                "Tracking WO supports requests up "
-                "to 10,000 records. The application "
-                "automatically reduces batch size "
-                "if the API times out."
-            )
-
-        max_pages = st.number_input(
-            "Max Pages (0 = All)",
-            min_value=0,
-            max_value=100000,
-            value=0,
-            step=1,
-            key=f"pages_{active_tab}"
-        )
-
-        delay_sec = st.slider(
-            "Delay Between Calls (sec)",
-            min_value=0.0,
-            max_value=3.0,
-            value=0.2,
-            step=0.1,
-            key=f"delay_{active_tab}"
-        )
+    delay_sec = st.slider(
+        "Delay Between Calls (sec)",
+        min_value=0.0,
+        max_value=3.0,
+        value=0.2,
+        step=0.1,
+        key=f"delay_{active_tab}"
+    )
 
     refresh_data = st.button(
         cfg["button"],
@@ -2618,115 +1582,57 @@ with st.sidebar:
 
     st.divider()
 
-    st.subheader(
-        "Database Information"
+    st.subheader("Database Information")
+
+    st.metric(
+        "Database Size",
+        f"{get_database_size():.2f} MB"
     )
 
-    try:
-
-        st.metric(
-            "Database Size",
-            f"{get_database_size():.2f} MB"
-        )
-
-    except Exception as error:
-
-        st.warning(
-            f"Database size unavailable: {error}"
-        )
+    st.caption("Database: Shared PostgreSQL")
 
     st.caption(
-        "Database: Shared PostgreSQL"
-    )
-
-    st.caption(
-        "Saved records remain available "
-        "without a Bearer Token."
+        "Saved records remain available without "
+        "a SCEF Bearer Token."
     )
 
 
 # ==========================================================
-# 32. REFRESH DATABASE
+# 22. REFRESH DATABASE
 # ==========================================================
 
 if refresh_data:
 
     if not auth_token:
 
-        st.error(
-            "Bearer Token not configured."
-        )
+        st.error("Bearer Token not configured.")
 
     else:
 
+        filters = []
+
+        if apply_filter and cfg["default_filter"]:
+            filters = [cfg["default_filter"]]
+
+        headers = build_headers(
+            token=auth_token,
+            origin=origin_url
+        )
+
         try:
 
-            with st.spinner(
-                "Extracting SCEF records..."
-            ):
+            with st.spinner("Extracting SCEF records..."):
 
-                if is_material_price:
-
-                    column_titles = json.loads(
-                        column_titles_text
-                    )
-
-                    filters = json.loads(
-                        filters_text
-                    )
-
-                    if not isinstance(
-                        column_titles,
-                        list
-                    ):
-
-                        raise ValueError(
-                            "Column titles must be a JSON list."
-                        )
-
-                    if not isinstance(
-                        filters,
-                        list
-                    ):
-
-                        raise ValueError(
-                            "Current filters must be a JSON list."
-                        )
-
-                    total_saved = refresh_material_price(
-                        token=auth_token,
-                        column_titles=column_titles,
-                        filters=filters
-                    )
-
-                else:
-
-                    filters = []
-
-                    if (
-                        apply_filter
-                        and cfg["default_filter"]
-                    ):
-
-                        filters = [
-                            cfg["default_filter"]
-                        ]
-
-                    headers = build_headers(
-                        token=auth_token,
-                        origin=ORIGIN_URL
-                    )
-
-                    total_saved = fetch_and_save_to_postgresql(
-                        url=api_url,
-                        headers=headers,
-                        country=COUNTRY,
-                        filters=filters,
-                        page_size=int(batch_size),
-                        page_limit=int(max_pages),
-                        delay=delay_sec,
-                        table_name=table_name
-                    )
+                total_saved = fetch_and_save_to_postgresql(
+                    url=api_url,
+                    headers=headers,
+                    country=country,
+                    filters=filters,
+                    page_size=int(batch_size),
+                    page_limit=int(max_pages),
+                    delay=delay_sec,
+                    table_name=table_name
+                )
 
             st.success(
                 f"{total_saved:,} records successfully "
@@ -2771,23 +1677,19 @@ if refresh_data:
 
 
 # ==========================================================
-# 33. DATABASE OVERVIEW
+# 23. DATABASE OVERVIEW
 # ==========================================================
 
 if table_exists(table_name):
 
-    total_records = count_database_records(
-        table_name
-    )
+    total_records = count_database_records(table_name)
 
     st.success(
         f"{total_records:,} records available "
         "in PostgreSQL."
     )
 
-    last_refresh = get_last_refresh(
-        table_name
-    )
+    last_refresh = get_last_refresh(table_name)
 
     if last_refresh:
 
@@ -2797,16 +1699,12 @@ if table_exists(table_name):
         )
 
     # ======================================================
-    # 34. SEARCH
+    # 24. SEARCH AND FILTER
     # ======================================================
 
-    st.subheader(
-        "Search Database"
-    )
+    st.subheader("Search Database")
 
-    col_search, col_filter = st.columns(
-        [3, 1]
-    )
+    col_search, col_filter = st.columns([3, 1])
 
     with col_search:
 
@@ -2814,7 +1712,7 @@ if table_exists(table_name):
             "Search All Columns",
             placeholder=(
                 "WO number, material, description, "
-                "plant, valuation type..."
+                "plant, planned order..."
             ),
             key=f"search_{active_tab}"
         )
@@ -2825,9 +1723,7 @@ if table_exists(table_name):
 
         if active_tab == "MRP Review":
 
-            options = get_recommendation_options(
-                table_name
-            )
+            options = get_recommendation_options(table_name)
 
             recommendation = st.selectbox(
                 "Recommendation",
@@ -2835,14 +1731,8 @@ if table_exists(table_name):
                 key=f"recommendation_{active_tab}"
             )
 
-        elif is_material_price:
-
-            st.info(
-                "Valuation Type: BLOC-*"
-            )
-
     # ======================================================
-    # 35. FILTERED COUNT
+    # 25. FILTERED RECORD COUNT
     # ======================================================
 
     filtered_count = count_database_records(
@@ -2851,12 +1741,10 @@ if table_exists(table_name):
         recommendation
     )
 
-    columns = get_table_columns(
-        table_name
-    )
+    columns = get_table_columns(table_name)
 
     # ======================================================
-    # 36. KPI METRICS
+    # 26. KPI METRICS
     # ======================================================
 
     col1, col2, col3 = st.columns(3)
@@ -2874,59 +1762,40 @@ if table_exists(table_name):
     col3.metric(
         "Total Columns",
         len(columns) - (
-            1
-            if "_scef_row_id" in columns
-            else 0
+            1 if "_scef_row_id" in columns else 0
         )
     )
 
     st.divider()
 
     # ======================================================
-    # 37. DATABASE PAGINATION
+    # 27. DATABASE PAGINATION
     # ======================================================
 
-    st.subheader(
-        "Database Records"
-    )
+    st.subheader("Database Records")
 
     total_pages = max(
         1,
-        math.ceil(
-            filtered_count / PAGE_SIZE
-        )
+        math.ceil(filtered_count / PAGE_SIZE)
     )
 
-    page_key = (
-        f"page_{active_tab}"
-    )
-
-    filter_key = (
-        f"last_filter_{active_tab}"
-    )
+    page_key = f"page_{active_tab}"
+    filter_key = f"last_filter_{active_tab}"
 
     current_filter = (
         search_term,
         recommendation
     )
 
-    if (
-        st.session_state.get(filter_key)
-        != current_filter
-    ):
+    if st.session_state.get(filter_key) != current_filter:
 
-        st.session_state[filter_key] = (
-            current_filter
-        )
-
+        st.session_state[filter_key] = current_filter
         st.session_state[page_key] = 1
 
     if page_key not in st.session_state:
-
         st.session_state[page_key] = 1
 
     if st.session_state[page_key] > total_pages:
-
         st.session_state[page_key] = total_pages
 
     page_number = st.number_input(
@@ -2963,18 +1832,14 @@ if table_exists(table_name):
     )
 
     # ======================================================
-    # 38. CSV EXPORT
+    # 28. CSV EXPORT
     # ======================================================
 
     st.divider()
 
-    st.subheader(
-        "Export Database Records"
-    )
+    st.subheader("Export Database Records")
 
-    export_key = (
-        f"export_path_{active_tab}"
-    )
+    export_key = f"export_path_{active_tab}"
 
     if st.button(
         "Prepare Filtered CSV",
@@ -2983,9 +1848,7 @@ if table_exists(table_name):
 
         try:
 
-            with st.spinner(
-                "Preparing CSV export..."
-            ):
+            with st.spinner("Preparing CSV export..."):
 
                 csv_path = export_database_to_csv(
                     table_name=table_name,
@@ -2993,21 +1856,16 @@ if table_exists(table_name):
                     recommendation=recommendation
                 )
 
-                old_path = st.session_state.get(
-                    export_key
-                )
+                old_path = st.session_state.get(export_key)
 
                 if (
                     old_path
                     and old_path != csv_path
                     and os.path.exists(old_path)
                 ):
-
                     os.remove(old_path)
 
-                st.session_state[export_key] = (
-                    csv_path
-                )
+                st.session_state[export_key] = csv_path
 
                 st.session_state[
                     f"export_filter_{active_tab}"
@@ -3016,9 +1874,7 @@ if table_exists(table_name):
                     recommendation
                 )
 
-            st.success(
-                "CSV export prepared successfully."
-            )
+            st.success("CSV export prepared successfully.")
 
         except Exception as error:
 
@@ -3026,9 +1882,7 @@ if table_exists(table_name):
                 f"CSV export failed: {error}"
             )
 
-    csv_path = st.session_state.get(
-        export_key
-    )
+    csv_path = st.session_state.get(export_key)
 
     export_filter = st.session_state.get(
         f"export_filter_{active_tab}"
@@ -3043,9 +1897,7 @@ if table_exists(table_name):
         )
     ):
 
-        csv_size = os.path.getsize(
-            csv_path
-        )
+        csv_size = os.path.getsize(csv_path)
 
         st.caption(
             f"Prepared CSV size: "
@@ -3054,10 +1906,7 @@ if table_exists(table_name):
 
         if csv_size <= 20 * 1024 * 1024:
 
-            with open(
-                csv_path,
-                "rb"
-            ) as csv_file:
+            with open(csv_path, "rb") as csv_file:
 
                 st.download_button(
                     "📥 Download Filtered CSV",
