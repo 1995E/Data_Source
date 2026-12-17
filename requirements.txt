@@ -10,4 +10,3 @@ Python-IO
 os-sys
 sqlalchemy
 psycopg2-binary
-psycopg-binary
