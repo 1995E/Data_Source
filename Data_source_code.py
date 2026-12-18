@@ -48,7 +48,7 @@ logger = logging.getLogger("scef_data_intelligence")
 
 
 # ==========================================================
-# 3. MODERN ENTERPRISE CSS
+# 3. ENTERPRISE CSS
 # ==========================================================
 
 st.markdown(
@@ -360,22 +360,8 @@ def render_status(label, online=True):
 
 
 # ==========================================================
-# 5. DATABASE CONFIGURATION
+# 5. APPLICATION CONSTANTS
 # ==========================================================
-
-DATABASE_URL = st.secrets.get(
-    "DATABASE_URL",
-    ""
-)
-
-if not DATABASE_URL:
-
-    st.error(
-        "DATABASE_URL is missing from Streamlit Secrets."
-    )
-
-    st.stop()
-
 
 PAGE_SIZE = 1000
 CSV_BATCH_SIZE = 5000
@@ -401,52 +387,28 @@ MAX_STANDARD_BATCH_SIZE = 100000
 
 PROGRESS_UPDATE_INTERVAL = 2.0
 
-
-# ==========================================================
-# 6. MATERIAL PRICE CONFIGURATION
-# ==========================================================
-
-MATERIAL_PRICE_EXPORT_TIMEOUT = (
-    API_CONNECT_TIMEOUT,
-    EXPORT_READ_TIMEOUT
-)
-
 MATERIAL_PRICE_EXPORT_RETRIES = 3
 
-MATERIAL_PRICE_FALLBACK_ENABLED = True
-
-MATERIAL_PRICE_FALLBACK_BATCH_SIZE = 2000
-
-MATERIAL_PRICE_REQUIRED_COLUMNS = {
-    "Item Price",
-    "Stock Value"
-}
-
-# If True, Material Price refresh is rejected when the
-# required pricing fields are absent from the Excel file.
-REQUIRE_MATERIAL_PRICE_COLUMNS = True
-
-# The API may use different names for the same fields.
-# Only known, explicitly listed aliases are accepted.
-MATERIAL_PRICE_COLUMN_ALIASES = {
-    "Item Price": {
-        "Item Price",
-        "itemPrice",
-        "item_price",
-        "Unit Price",
-        "unitPrice"
-    },
-    "Stock Value": {
-        "Stock Value",
-        "stockValue",
-        "stock_value"
-    }
-}
+MAX_ERROR_RESPONSE_LENGTH = 1500
 
 
 # ==========================================================
-# 7. DATABASE ENGINE
+# 6. DATABASE CONFIGURATION
 # ==========================================================
+
+DATABASE_URL = st.secrets.get(
+    "DATABASE_URL",
+    ""
+)
+
+if not DATABASE_URL:
+
+    st.error(
+        "DATABASE_URL is missing from Streamlit Secrets."
+    )
+
+    st.stop()
+
 
 @st.cache_resource
 def get_engine(database_url):
@@ -468,7 +430,7 @@ engine = get_engine(DATABASE_URL)
 
 
 # ==========================================================
-# 8. API CONFIGURATION
+# 7. SCEF API CONFIGURATION
 # ==========================================================
 
 ORIGIN_URL = (
@@ -495,8 +457,6 @@ CONFIG = {
 
         "table": "tracking_wo",
 
-        "button": "Refresh Tracking WO",
-
         "token_secret": (
             "SCEF_TRACKING_WO_BEARER_TOKEN"
         ),
@@ -521,19 +481,13 @@ CONFIG = {
 
         "table": "material_overview",
 
-        "button": "Refresh Material Overview",
-
         "token_secret": (
             "SCEF_MATERIAL_OVERVIEW_BEARER_TOKEN"
         ),
 
-        "default_batch_size": (
-            DEFAULT_MATERIAL_OVERVIEW_BATCH_SIZE
-        ),
+        "default_batch_size": 2000,
 
-        "max_batch_size": (
-            MAX_MATERIAL_OVERVIEW_BATCH_SIZE
-        ),
+        "max_batch_size": MAX_MATERIAL_OVERVIEW_BATCH_SIZE,
 
         "default_filter": None,
 
@@ -550,8 +504,6 @@ CONFIG = {
         ),
 
         "table": "planned_orders",
-
-        "button": "Refresh Planned Orders",
 
         "token_secret": (
             "SCEF_MRP_BEARER_TOKEN"
@@ -581,8 +533,6 @@ CONFIG = {
 
         "table": "tracking_pr",
 
-        "button": "Refresh Tracking PR",
-
         "token_secret": (
             "SCEF_TRACKING_PR_BEARER_TOKEN"
         ),
@@ -606,8 +556,6 @@ CONFIG = {
         ),
 
         "table": "tracking_po",
-
-        "button": "Refresh Tracking PO",
 
         "token_secret": (
             "SCEF_TRACKING_PO_BEARER_TOKEN"
@@ -634,8 +582,6 @@ CONFIG = {
 
         "table": "material_price",
 
-        "button": "Refresh Material Price",
-
         "token_secret": (
             "SCEF_MATERIAL_PRICE_BEARER_TOKEN"
         ),
@@ -652,7 +598,7 @@ CONFIG = {
 
 
 # ==========================================================
-# 9. TOKEN CONFIGURATION
+# 8. TOKEN CONFIGURATION
 # ==========================================================
 
 def get_api_token(config):
@@ -674,7 +620,7 @@ def get_api_token(config):
 
 
 # ==========================================================
-# 10. DATABASE UTILITIES
+# 9. DATABASE UTILITIES
 # ==========================================================
 
 ALLOWED_TABLES = {
@@ -737,7 +683,9 @@ def get_database_size():
 
     with engine.connect() as conn:
 
-        size_bytes = conn.execute(query).scalar()
+        size_bytes = conn.execute(
+            query
+        ).scalar()
 
     return float(
         size_bytes or 0
@@ -745,7 +693,7 @@ def get_database_size():
 
 
 # ==========================================================
-# 11. INITIALIZE DATABASE
+# 10. INITIALIZE DATABASE
 # ==========================================================
 
 def initialize_database():
@@ -764,8 +712,11 @@ def initialize_database():
         """))
 
 
+initialize_database()
+
+
 # ==========================================================
-# 12. SAFE MATERIAL TABLE MIGRATION
+# 11. SAFE MATERIAL TABLE MIGRATION
 # ==========================================================
 
 def migrate_material_tables():
@@ -787,18 +738,14 @@ def migrate_material_tables():
         material_price
             = Material Price Excel
 
-    This migration avoids automatically renaming an
-    ambiguous material_price table when the legacy
-    Excel table is absent.
-
-    Existing tables are never overwritten.
+    Ambiguous configurations are not modified.
     """
 
     with engine.begin() as conn:
 
         conn.execute(text("""
             SELECT pg_advisory_xact_lock(
-                hashtext('scef_material_table_migration_v3')
+                hashtext('scef_material_table_migration_v4')
             )
         """))
 
@@ -815,66 +762,41 @@ def migrate_material_tables():
 
             return result is not None
 
-        old_excel_exists = exists(
+        old_excel = exists(
             "complete_material_overview"
         )
 
-        material_price_exists = exists(
+        price = exists(
             "material_price"
         )
 
-        material_overview_exists = exists(
+        overview = exists(
             "material_overview"
         )
 
-        if (
-            material_overview_exists
-            and not old_excel_exists
-        ):
-
+        if overview and not old_excel:
             return "already_migrated"
 
-        if (
-            not material_price_exists
-            and not old_excel_exists
-            and not material_overview_exists
-        ):
-
+        if not price and not old_excel and not overview:
             return "new_database"
 
-        if (
-            material_overview_exists
-            and old_excel_exists
-        ):
+        if overview and old_excel:
 
             raise RuntimeError(
                 "Migration conflict: material_overview "
-                "and complete_material_overview both exist. "
-                "Review the tables manually."
+                "and complete_material_overview both exist."
             )
 
-        if (
-            material_price_exists
-            and not old_excel_exists
-            and not material_overview_exists
-        ):
-
-            # This state is ambiguous.
-            # Do not rename material_price automatically.
+        if price and not old_excel and not overview:
 
             logger.warning(
-                "Existing material_price table detected "
-                "without legacy Excel table. "
+                "Ambiguous material_price table. "
                 "Automatic migration skipped."
             )
 
             return "ambiguous_skipped"
 
-        if (
-            old_excel_exists
-            and not material_price_exists
-            and not material_overview_exists
-        ):
+        if old_excel and not price and not overview:
 
             conn.execute(text("""
                 ALTER TABLE "complete_material_overview"
@@ -889,11 +811,7 @@ def migrate_material_tables():
 
             return "price_migrated"
 
-        if (
-            material_price_exists
-            and old_excel_exists
-            and not material_overview_exists
-        ):
+        if price and old_excel and not overview:
 
             conn.execute(text("""
                 ALTER TABLE "material_price"
@@ -925,8 +843,6 @@ def migrate_material_tables():
         return "no_migration_required"
 
 
-initialize_database()
-
 try:
 
     migration_status = migrate_material_tables()
@@ -934,14 +850,14 @@ try:
 except Exception as error:
 
     st.error(
-        f"PostgreSQL material table migration failed: {error}"
+        f"Database migration failed: {error}"
     )
 
     st.stop()
 
 
 # ==========================================================
-# 13. REFRESH HISTORY
+# 12. REFRESH HISTORY
 # ==========================================================
 
 def get_last_refresh(table_name):
@@ -968,7 +884,7 @@ def get_last_refresh(table_name):
 
 
 # ==========================================================
-# 14. SQL FILTERING
+# 13. SQL FILTERING
 # ==========================================================
 
 def build_sql_filter(
@@ -1038,9 +954,7 @@ def build_sql_filter(
                 "= :recommendation"
             )
 
-            params["recommendation"] = (
-                recommendation
-            )
+            params["recommendation"] = recommendation
 
     where_clause = ""
 
@@ -1055,7 +969,7 @@ def build_sql_filter(
 
 
 # ==========================================================
-# 15. DATABASE RECORD COUNT
+# 14. DATABASE RECORD COUNT
 # ==========================================================
 
 def count_database_records(
@@ -1092,7 +1006,7 @@ def count_database_records(
 
 
 # ==========================================================
-# 16. SQL PAGINATION
+# 15. SQL PAGINATION
 # ==========================================================
 
 def load_database_page(
@@ -1150,7 +1064,7 @@ def load_database_page(
 
 
 # ==========================================================
-# 17. RECOMMENDATION OPTIONS
+# 16. RECOMMENDATION OPTIONS
 # ==========================================================
 
 def get_recommendation_options(table_name):
@@ -1196,14 +1110,14 @@ def get_recommendation_options(table_name):
 
 
 # ==========================================================
-# 18. API SESSION AND AUTHENTICATION
+# 17. API HEADERS
 # ==========================================================
 
-def build_headers(token, origin):
+def build_headers(token, origin, excel=False):
 
     origin = origin.strip().rstrip("/")
 
-    return {
+    headers = {
         "Authorization": (
             f"Bearer {token.strip()}"
         ),
@@ -1222,6 +1136,20 @@ def build_headers(token, origin):
         )
     }
 
+    if excel:
+
+        headers["Accept"] = (
+            "application/vnd.openxmlformats-"
+            "officedocument.spreadsheetml.sheet,"
+            "application/octet-stream,*/*"
+        )
+
+    return headers
+
+
+# ==========================================================
+# 18. API SESSION
+# ==========================================================
 
 def create_api_session():
 
@@ -1253,11 +1181,6 @@ def create_api_session():
 # ==========================================================
 
 def sanitize_api_error(message, headers=None):
-
-    """
-    Remove bearer tokens and common credential fields
-    before displaying or logging API errors.
-    """
 
     message = str(message or "")
 
@@ -1303,17 +1226,10 @@ def sanitize_api_error(message, headers=None):
                     "[REDACTED]"
                 )
 
-    return message[:1500]
+    return message[:MAX_ERROR_RESPONSE_LENGTH]
 
 
 def get_api_error_details(response, headers=None):
-
-    status_code = response.status_code
-
-    content_type = response.headers.get(
-        "Content-Type",
-        ""
-    )
 
     request_id = (
         response.headers.get("X-Request-ID")
@@ -1324,22 +1240,23 @@ def get_api_error_details(response, headers=None):
 
     try:
 
-        response_text = response.text[:1500]
+        response_text = response.text
 
     except Exception:
 
         response_text = "Unable to read response body."
 
-    response_text = sanitize_api_error(
-        response_text,
-        headers
-    )
-
     return {
-        "status_code": status_code,
-        "content_type": content_type,
+        "status_code": response.status_code,
+        "content_type": response.headers.get(
+            "Content-Type",
+            ""
+        ),
         "request_id": request_id,
-        "response_text": response_text
+        "response_text": sanitize_api_error(
+            response_text,
+            headers
+        )
     }
 
 
@@ -1469,55 +1386,7 @@ def normalize_api_batch(items):
 
 
 # ==========================================================
-# 22. MATERIAL PRICE COLUMN VALIDATION
-# ==========================================================
-
-def normalize_column_name(name):
-
-    return re.sub(
-        r"[^a-z0-9]",
-        "",
-        str(name).strip().lower()
-    )
-
-
-def validate_material_price_columns(columns):
-
-    available = {
-        normalize_column_name(col)
-        for col in columns
-    }
-
-    missing = []
-
-    for required_column in MATERIAL_PRICE_REQUIRED_COLUMNS:
-
-        aliases = MATERIAL_PRICE_COLUMN_ALIASES.get(
-            required_column,
-            {required_column}
-        )
-
-        accepted = {
-            normalize_column_name(alias)
-            for alias in aliases
-        }
-
-        if not available.intersection(accepted):
-
-            missing.append(required_column)
-
-    if missing:
-
-        raise ValueError(
-            "Material Price data is missing required "
-            "pricing columns: "
-            + ", ".join(sorted(missing))
-            + ". Existing database records were preserved."
-        )
-
-
-# ==========================================================
-# 23. FAST POSTGRESQL COPY
+# 22. FAST POSTGRESQL COPY
 # ==========================================================
 
 def fast_copy_rows(
@@ -1600,7 +1469,7 @@ def fast_copy_rows(
 
 
 # ==========================================================
-# 24. DATAFRAME COPY WRAPPER
+# 23. DATAFRAME COPY WRAPPER
 # ==========================================================
 
 def copy_dataframe_to_postgresql(
@@ -1650,7 +1519,7 @@ def copy_dataframe_to_postgresql(
 
 
 # ==========================================================
-# 25. STAGING TABLE UTILITIES
+# 24. STAGING TABLE UTILITIES
 # ==========================================================
 
 def create_staging_table(
@@ -1737,10 +1606,6 @@ def replace_database_table(
             }
         )
 
-        # Transactional replacement:
-        # If the rename or history insert fails,
-        # PostgreSQL rolls back the DROP as well.
-
         conn.execute(text(f"""
             DROP TABLE IF EXISTS
             {quote_identifier(table_name)}
@@ -1801,7 +1666,7 @@ def cleanup_staging_table(staging_table):
 
 
 # ==========================================================
-# 26. JSON API REQUEST
+# 25. JSON API REQUEST
 # ==========================================================
 
 def fetch_api_page(
@@ -1926,7 +1791,7 @@ def fetch_api_page(
 
 
 # ==========================================================
-# 27. JSON API EXTRACTION
+# 26. JSON API EXTRACTION
 # ==========================================================
 
 def fetch_and_save_to_postgresql(
@@ -1937,8 +1802,7 @@ def fetch_and_save_to_postgresql(
     page_size,
     page_limit,
     delay,
-    table_name,
-    required_columns=None
+    table_name
 ):
 
     validate_table_name(table_name)
@@ -2060,12 +1924,6 @@ def fetch_and_save_to_postgresql(
                 previous_page_signature = page_signature
 
                 batch_df = normalize_api_batch(items)
-
-                if required_columns:
-
-                    validate_material_price_columns(
-                        batch_df.columns
-                    )
 
                 if not staging_created:
 
@@ -2204,121 +2062,320 @@ def fetch_and_save_to_postgresql(
 
 
 # ==========================================================
-# 28. MATERIAL PRICE EXPORT PAYLOAD
+# 27. MATERIAL PRICE EXPORT FILTER DEFINITIONS
+# ==========================================================
+#
+# IMPORTANT:
+#
+# These definitions reproduce the structure shown
+# in the successful browser request.
+#
+# The "name" field is the API filter identifier.
+#
+# The "label" field is the browser display label.
+#
+# They are not always identical.
+#
+# ==========================================================
+
+MATERIAL_PRICE_FILTER_DEFINITIONS = [
+
+    ("Material number", "Material n°", True),
+    ("FLOC", "FLOC", True),
+
+    (
+        "Material description",
+        "Material description",
+        True
+    ),
+
+    (
+        "Manufacturer name",
+        "Manufacturer name",
+        True
+    ),
+
+    (
+        "Manufacturer part number",
+        "Manufacturer P/N",
+        True
+    ),
+
+    ("Material group", "Material group", False),
+
+    (
+        "Material discipline",
+        "Material discipline",
+        False
+    ),
+
+    ("Unit", "Unit", False),
+
+    ("Criticality", "Criticality", False),
+
+    ("Plant Code", "Plant Code", False),
+
+    ("Plant", "Plant", False),
+
+    ("Critical Part", "Critical part", False),
+
+    ("Storage bin", "Storage bin", False),
+
+    ("FASD", "FASD", False),
+
+    (
+        "Availability status",
+        "Availability status",
+        True
+    ),
+
+    (
+        "Blocking status",
+        "Blocking status",
+        False
+    ),
+
+    ("Gest", "Gest", False),
+
+    ("MRPType", "MRP Type", False),
+
+    ("MRP GRP", "MRP GRP", False),
+
+    (
+        "Reserved Stock",
+        "Reserved Stock",
+        False
+    ),
+
+    ("Stock qty", "Stock qty", False),
+
+    (
+        "Blocked Stock Qty",
+        "Blocked Stock Qty",
+        False
+    ),
+
+    ("Safety", "Safety", False),
+
+    ("Min", "Min", False),
+
+    ("Max", "Max", False),
+
+    (
+        "Deletion status",
+        "Deletion status",
+        True
+    ),
+
+    (
+        "Material Regime",
+        "Material Regime",
+        False
+    )
+]
+
+
+# ==========================================================
+# 28. MATERIAL PRICE EXPORT COLUMNS
+# ==========================================================
+#
+# This list follows the successful browser payload.
+#
+# "Material Price" is intentionally included
+# as the final exported column.
+#
+# ==========================================================
+
+MATERIAL_PRICE_EXPORT_COLUMNS = [
+
+    "Material n°",
+    "Material description",
+    "Manufacturer name",
+    "Manufacturer P/N",
+    "Material group",
+    "Material discipline",
+    "Unit",
+    "Material Regime",
+    "Criticality",
+    "Plant code",
+    "Plant",
+    "Critical part",
+    "Storage bin",
+    "FASD",
+    "Availability status",
+    "Blocking status",
+    "Gest",
+    "MRP Type",
+    "MRP GRP",
+    "Blocked Stock Qty",
+    "Safety",
+    "Min",
+    "Max",
+    "Stock Quantity",
+    "Item Price",
+    "Stock Value",
+    "Valuation Type",
+    "Price Controller",
+    "Material Price"
+]
+
+
+# ==========================================================
+# 29. EXACT MATERIAL PRICE EXPORT PAYLOAD
 # ==========================================================
 
 def build_material_export_payload():
 
-    filter_names = [
-        "Material number",
-        "FLOC",
-        "Material description",
-        "Manufacturer name",
-        "Manufacturer part number",
-        "Material group",
-        "Material discipline",
-        "Unit",
-        "Criticality",
-        "Plant Code",
-        "Plant",
-        "Critical Part",
-        "Storage bin",
-        "FASD",
-        "Availability status",
-        "Blocking status",
-        "Gest",
-        "MRPType",
-        "MRP GRP",
-        "Reserved Stock",
-        "Stock qty",
-        "Blocked Stock Qty",
-        "Safety",
-        "Min",
-        "Max",
-        "Deletion status",
-        "Material Regime"
-    ]
-
-    predefined_filters = {
-        "Material number",
-        "FLOC",
-        "Material description",
-        "Manufacturer name",
-        "Manufacturer part number",
-        "Plant Code",
-        "Availability status",
-        "Deletion status"
-    }
-
     current_filters = []
 
-    for name in filter_names:
+    availability_status_values = [
+        "At stock mini",
+        "Missing",
+        "OK",
+        "Non-stocked",
+        "Unknown MRP type"
+    ]
+
+    for (
+        filter_name,
+        filter_label,
+        is_predefined
+    ) in MATERIAL_PRICE_FILTER_DEFINITIONS:
 
         selected = []
 
-        if name == "Availability status":
+        if filter_name == "Availability status":
 
-            selected = [
-                "At stock mini",
-                "Missing",
-                "OK",
-                "Non-stocked",
-                "Unknown MRP type"
-            ]
+            selected = availability_status_values.copy()
 
-        current_filters.append({
-            "name": name,
+        filter_object = {
+            "name": filter_name,
             "selected": selected,
             "currentlyShown": 100,
-            "label": name,
-            "isPredefined": (
-                name in predefined_filters
-            ),
+            "label": filter_label,
+            "isPredefined": is_predefined,
             "selectedNot": [],
             "values": None,
             "filtered": None
-        })
+        }
 
-    columns_to_export = [
-        "Material n°",
-        "Material description",
-        "Manufacturer name",
-        "Manufacturer P/N",
-        "Material group",
-        "Material discipline",
-        "Unit",
-        "Material Regime",
-        "Criticality",
-        "Plant code",
-        "Plant",
-        "Critical part",
-        "Storage bin",
-        "FASD",
-        "Availability status",
-        "Blocking status",
-        "Gest",
-        "MRP Type",
-        "MRP GRP",
-        "Blocked Stock Qty",
-        "Safety",
-        "Min",
-        "Max",
-        "Stock Quantity",
-        "Item Price",
-        "Stock Value",
-        "Valuation Type",
-        "Price Controller"
-    ]
+        # Browser payload includes show=false
+        # specifically for Reserved Stock.
 
-    return {
+        if filter_name == "Reserved Stock":
+
+            filter_object["show"] = False
+
+        current_filters.append(
+            filter_object
+        )
+
+    payload = {
         "currentFilters": current_filters,
-        "columnTitlesToExport": columns_to_export,
+        "columnTitlesToExport": (
+            MATERIAL_PRICE_EXPORT_COLUMNS.copy()
+        ),
         "materialPrice": True
     }
 
+    return payload
+
 
 # ==========================================================
-# 29. MATERIAL PRICE EXCEL DOWNLOAD
+# 30. VALIDATE MATERIAL PRICE PAYLOAD
+# ==========================================================
+
+def validate_material_export_payload(payload):
+
+    required_keys = {
+        "currentFilters",
+        "columnTitlesToExport",
+        "materialPrice"
+    }
+
+    if set(payload.keys()) != required_keys:
+
+        raise ValueError(
+            "Material Price export payload "
+            "contains unexpected keys."
+        )
+
+    if payload["materialPrice"] is not True:
+
+        raise ValueError(
+            "materialPrice must be true."
+        )
+
+    filters = payload["currentFilters"]
+
+    if len(filters) != len(
+        MATERIAL_PRICE_FILTER_DEFINITIONS
+    ):
+
+        raise ValueError(
+            "Material Price filter count mismatch."
+        )
+
+    expected_filter_keys = {
+        "name",
+        "selected",
+        "currentlyShown",
+        "label",
+        "isPredefined",
+        "selectedNot",
+        "values",
+        "filtered"
+    }
+
+    for filter_object in filters:
+
+        filter_name = filter_object["name"]
+
+        actual_keys = set(
+            filter_object.keys()
+        )
+
+        if filter_name == "Reserved Stock":
+
+            if filter_object.get("show") is not False:
+
+                raise ValueError(
+                    "Reserved Stock must have show=false."
+                )
+
+            actual_keys.discard("show")
+
+        if actual_keys != expected_filter_keys:
+
+            raise ValueError(
+                "Invalid filter structure: "
+                f"{filter_name}"
+            )
+
+    if (
+        payload["columnTitlesToExport"]
+        != MATERIAL_PRICE_EXPORT_COLUMNS
+    ):
+
+        raise ValueError(
+            "Material Price export columns mismatch."
+        )
+
+    if (
+        payload["columnTitlesToExport"][-1]
+        != "Material Price"
+    ):
+
+        raise ValueError(
+            "Material Price must be the final "
+            "export column."
+        )
+
+    return True
+
+
+# ==========================================================
+# 31. MATERIAL PRICE EXCEL DOWNLOAD
 # ==========================================================
 
 def download_material_excel(
@@ -2330,14 +2387,21 @@ def download_material_excel(
 
     payload = build_material_export_payload()
 
+    validate_material_export_payload(
+        payload
+    )
+
     request_headers = headers.copy()
 
     request_headers["Accept"] = (
-        "application/vnd.openxmlformats-officedocument."
-        "spreadsheetml.sheet,application/octet-stream,*/*"
+        "application/vnd.openxmlformats-"
+        "officedocument.spreadsheetml.sheet,"
+        "application/octet-stream,*/*"
     )
 
-    request_headers["Content-Type"] = "application/json"
+    request_headers["Content-Type"] = (
+        "application/json"
+    )
 
     temp_file = tempfile.NamedTemporaryFile(
         suffix=".xlsx",
@@ -2369,9 +2433,14 @@ def download_material_excel(
                     with session.post(
                         url,
                         headers=request_headers,
-                        params={"country": country},
+                        params={
+                            "country": country
+                        },
                         json=payload,
-                        timeout=MATERIAL_PRICE_EXPORT_TIMEOUT,
+                        timeout=(
+                            API_CONNECT_TIMEOUT,
+                            EXPORT_READ_TIMEOUT
+                        ),
                         stream=True
                     ) as response:
 
@@ -2417,20 +2486,20 @@ def download_material_excel(
                                     f"request with HTTP "
                                     f"{response.status_code}. "
                                     "Request ID: "
-                                    f"{details['request_id']}"
+                                    f"{details['request_id']}. "
+                                    "Response: "
+                                    f"{details['response_text']}"
                                 )
 
-                            last_error = (
-                                requests.exceptions.HTTPError(
-                                    "Material Price export failed: "
-                                    f"HTTP {response.status_code}. "
-                                    "Request ID: "
-                                    f"{details['request_id']}",
-                                    response=response
-                                )
+                            raise requests.exceptions.HTTPError(
+                                "Material Price export failed: "
+                                f"HTTP {response.status_code}. "
+                                "Request ID: "
+                                f"{details['request_id']}. "
+                                "Response: "
+                                f"{details['response_text']}",
+                                response=response
                             )
-
-                            raise last_error
 
                         content_type = (
                             response.headers.get(
@@ -2482,9 +2551,6 @@ def download_material_excel(
                             "SCEF response is not a valid "
                             "XLSX file."
                         )
-
-                    # Validate that openpyxl can read
-                    # the downloaded workbook.
 
                     workbook = load_workbook(
                         temp_path,
@@ -2550,7 +2616,43 @@ def download_material_excel(
 
 
 # ==========================================================
-# 30. FAST EXCEL TO POSTGRESQL IMPORT
+# 32. MATERIAL PRICE EXCEL COLUMN VALIDATION
+# ==========================================================
+
+def normalize_column_name(name):
+
+    return re.sub(
+        r"[^a-z0-9]",
+        "",
+        str(name).strip().lower()
+    )
+
+
+def validate_material_price_columns(columns):
+
+    available = {
+        normalize_column_name(col)
+        for col in columns
+    }
+
+    required = {
+        "itemprice",
+        "stockvalue"
+    }
+
+    missing = required - available
+
+    if missing:
+
+        raise ValueError(
+            "Material Price Excel is missing "
+            "required pricing columns: "
+            + ", ".join(sorted(missing))
+        )
+
+
+# ==========================================================
+# 33. FAST EXCEL TO POSTGRESQL IMPORT
 # ==========================================================
 
 def import_material_excel_fast(
@@ -2617,7 +2719,9 @@ def import_material_excel_fast(
         columns = []
         used_names = set()
 
-        for index, value in enumerate(header_row):
+        for index, value in enumerate(
+            header_row
+        ):
 
             column_name = (
                 str(value).strip()
@@ -2633,7 +2737,9 @@ def import_material_excel_fast(
 
             if column_name == "_scef_row_id":
 
-                column_name = "source_scef_row_id"
+                column_name = (
+                    "source_scef_row_id"
+                )
 
             original_name = column_name
             suffix = 2
@@ -2649,10 +2755,7 @@ def import_material_excel_fast(
             used_names.add(column_name)
             columns.append(column_name)
 
-        if (
-            table_name == "material_price"
-            and REQUIRE_MATERIAL_PRICE_COLUMNS
-        ):
+        if table_name == "material_price":
 
             validate_material_price_columns(
                 columns
@@ -2734,7 +2837,8 @@ def import_material_excel_fast(
 
                 normalized_row.extend(
                     [None] * (
-                        len(columns) - len(normalized_row)
+                        len(columns)
+                        - len(normalized_row)
                     )
                 )
 
@@ -2759,7 +2863,8 @@ def import_material_excel_fast(
                 current_time = time.monotonic()
 
                 if (
-                    current_time - last_ui_update
+                    current_time
+                    - last_ui_update
                     >= PROGRESS_UPDATE_INTERVAL
                 ):
 
@@ -2918,9 +3023,6 @@ def import_material_excel_fast(
             except Exception:
                 pass
 
-        # Close the transaction before attempting
-        # to drop the staging table.
-
         if cursor is not None:
 
             try:
@@ -2960,90 +3062,7 @@ def import_material_excel_fast(
 
 
 # ==========================================================
-# 31. MATERIAL PRICE JSON FALLBACK
-# ==========================================================
-
-def refresh_material_price_json_fallback(
-    headers,
-    country,
-    table_name
-):
-
-    fallback_url = (
-        API_BASE_URL
-        + "/api/v1/material/availability-on-stock"
-    )
-
-    status = st.empty()
-
-    status.info(
-        "Checking whether the JSON API provides "
-        "Material Price information..."
-    )
-
-    with create_api_session() as session:
-
-        (
-            items,
-            actual_size,
-            reported_total
-        ) = fetch_api_page(
-            session=session,
-            url=fallback_url,
-            headers=headers,
-            country=country,
-            filters=[],
-            offset=0,
-            requested_count=MATERIAL_PRICE_FALLBACK_BATCH_SIZE,
-            min_batch_size=MIN_API_BATCH_SIZE,
-            status_placeholder=status
-        )
-
-    if not items:
-
-        raise ValueError(
-            "JSON fallback returned no records."
-        )
-
-    if not all(
-        isinstance(item, dict)
-        for item in items
-    ):
-
-        raise ValueError(
-            "JSON fallback returned invalid records."
-        )
-
-    sample_df = normalize_api_batch(items)
-
-    # Critical safety check:
-    # Do not replace Material Price with Material Overview
-    # unless actual pricing fields are available.
-
-    validate_material_price_columns(
-        sample_df.columns
-    )
-
-    status.success(
-        "Required pricing columns detected. "
-        "Starting full JSON extraction..."
-    )
-
-    return fetch_and_save_to_postgresql(
-        url=fallback_url,
-        headers=headers,
-        country=country,
-        filters=[],
-        page_size=MATERIAL_PRICE_FALLBACK_BATCH_SIZE,
-        page_limit=0,
-        delay=0.2,
-        table_name=table_name,
-        required_columns=MATERIAL_PRICE_REQUIRED_COLUMNS
-    )
-
-
-# ==========================================================
-# 32. MATERIAL PRICE REFRESH WORKFLOW
+# 34. MATERIAL PRICE REFRESH WORKFLOW
 # ==========================================================
 
 def refresh_material_price(
@@ -3059,68 +3078,17 @@ def refresh_material_price(
 
     try:
 
-        try:
-
-            excel_path = download_material_excel(
-                url=url,
-                headers=headers,
-                country=country,
-                status_placeholder=status
-            )
-
-        except (
-            requests.exceptions.HTTPError,
-            requests.exceptions.Timeout,
-            requests.exceptions.ConnectionError,
-            RuntimeError,
-            ValueError
-        ) as export_error:
-
-            logger.warning(
-                "Material Price Excel export unavailable: %s",
-                export_error
-            )
-
-            if not MATERIAL_PRICE_FALLBACK_ENABLED:
-                raise
-
-            status.warning(
-                "Excel export unavailable. "
-                "Checking JSON fallback..."
-            )
-
-            try:
-
-                return refresh_material_price_json_fallback(
-                    headers=headers,
-                    country=country,
-                    table_name=table_name
-                )
-
-            except Exception as fallback_error:
-
-                raise RuntimeError(
-                    "Material Price refresh could not "
-                    "be completed. "
-                    f"Excel export error: {export_error}. "
-                    f"JSON fallback error: {fallback_error}. "
-                    "Existing PostgreSQL records "
-                    "were preserved."
-                ) from fallback_error
-
-        status.info(
-            "Importing Material Price into PostgreSQL..."
+        excel_path = download_material_excel(
+            url=url,
+            headers=headers,
+            country=country,
+            status_placeholder=status
         )
 
         total_records = import_material_excel_fast(
             excel_path=excel_path,
             table_name=table_name,
             batch_size=batch_size
-        )
-
-        status.success(
-            f"Material Price refreshed: "
-            f"{total_records:,} records."
         )
 
         return total_records
@@ -3136,7 +3104,7 @@ def refresh_material_price(
 
 
 # ==========================================================
-# 33. CSV EXPORT
+# 35. CSV EXPORT
 # ==========================================================
 
 def export_database_to_csv(
@@ -3216,7 +3184,7 @@ def export_database_to_csv(
 
 
 # ==========================================================
-# 34. APPLICATION HEADER
+# 36. APPLICATION HEADER
 # ==========================================================
 
 st.markdown(
@@ -3233,7 +3201,7 @@ st.markdown(
 
 
 # ==========================================================
-# 35. NAVIGATION
+# 37. NAVIGATION
 # ==========================================================
 
 active_tab = st.segmented_control(
@@ -3268,7 +3236,7 @@ is_excel_export = (
 
 
 # ==========================================================
-# 36. DATABASE STATUS
+# 38. DATABASE STATUS
 # ==========================================================
 
 database_size = get_database_size()
@@ -3289,7 +3257,7 @@ last_refresh = (
 
 
 # ==========================================================
-# 37. WORKSPACE TITLE
+# 39. WORKSPACE TITLE
 # ==========================================================
 
 title_col, status_col = st.columns(
@@ -3319,7 +3287,7 @@ with status_col:
 
 
 # ==========================================================
-# 38. SIDEBAR CONTROL CENTER
+# 40. SIDEBAR CONTROL CENTER
 # ==========================================================
 
 with st.sidebar:
@@ -3389,17 +3357,29 @@ with st.sidebar:
         )
 
         st.markdown(
-            "### Material Price Options"
+            "### Material Price Export"
+        )
+
+        st.success(
+            "Browser-aligned export payload configured."
         )
 
         st.caption(
-            "Excel export is attempted first. "
-            "If it fails, the JSON endpoint is checked "
-            "for required pricing fields."
+            "Endpoint: "
+            "/api/v1/material/"
+            "availability-on-stock/export"
         )
 
         st.caption(
-            "Required fields: Item Price and Stock Value."
+            "Method: POST | Country: Angola"
+        )
+
+        st.caption(
+            "Material Price export enabled."
+        )
+
+        st.caption(
+            "29 export columns configured."
         )
 
         apply_filter = False
@@ -3479,14 +3459,15 @@ with st.sidebar:
 
 
 # ==========================================================
-# 39. DATA REFRESH WORKFLOW
+# 41. DATA REFRESH WORKFLOW
 # ==========================================================
 
 if refresh_data:
 
     headers = build_headers(
         token=auth_token,
-        origin=origin_url
+        origin=origin_url,
+        excel=is_excel_export
     )
 
     try:
@@ -3576,14 +3557,14 @@ if refresh_data:
         elif status_code == 500:
 
             st.error(
-                "SCEF server returned HTTP 500. "
-                "The requested operation failed."
+                "SCEF server returned HTTP 500."
             )
 
             st.warning(
-                "Possible causes include server-side "
-                "export processing errors, unsupported "
-                "request filters, or a large export."
+                "The browser export succeeds, but this "
+                "request was rejected by the server. "
+                "Check the request payload, authentication "
+                "context, and server response."
             )
 
         elif status_code == 413:
@@ -3596,8 +3577,7 @@ if refresh_data:
         elif status_code == 429:
 
             st.error(
-                "SCEF API rate limit reached. "
-                "Retry later."
+                "SCEF API rate limit reached."
             )
 
         else:
@@ -3638,8 +3618,7 @@ if refresh_data:
                 )
 
         st.info(
-            "Previously saved records "
-            "remain available."
+            "Previously saved records remain available."
         )
 
     except Exception as error:
@@ -3654,13 +3633,12 @@ if refresh_data:
         )
 
         st.info(
-            "Previously saved records "
-            "remain available."
+            "Previously saved records remain available."
         )
 
 
 # ==========================================================
-# 40. DATASET OVERVIEW
+# 42. DATASET OVERVIEW
 # ==========================================================
 
 if table_exists(table_name):
@@ -3678,7 +3656,7 @@ if table_exists(table_name):
     )
 
     # ======================================================
-    # 41. SEARCH AND FILTER PANEL
+    # 43. SEARCH AND FILTER PANEL
     # ======================================================
 
     with st.container(border=True):
@@ -3728,7 +3706,7 @@ if table_exists(table_name):
                 )
 
     # ======================================================
-    # 42. FILTERED METRICS
+    # 44. FILTERED METRICS
     # ======================================================
 
     filtered_count = count_database_records(
@@ -3763,7 +3741,7 @@ if table_exists(table_name):
     )
 
     # ======================================================
-    # 43. DATA EXPLORER
+    # 45. DATA EXPLORER
     # ======================================================
 
     st.write("")
@@ -3860,7 +3838,7 @@ if table_exists(table_name):
         )
 
     # ======================================================
-    # 44. EXPORT CENTER
+    # 46. EXPORT CENTER
     # ======================================================
 
     st.write("")
@@ -3991,7 +3969,7 @@ else:
 
 
 # ==========================================================
-# 45. FOOTER
+# 47. FOOTER
 # ==========================================================
 
 st.markdown(
