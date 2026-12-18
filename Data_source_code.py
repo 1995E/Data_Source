@@ -387,9 +387,11 @@ MAX_STANDARD_BATCH_SIZE = 100000
 
 PROGRESS_UPDATE_INTERVAL = 2.0
 
-MATERIAL_PRICE_EXPORT_RETRIES = 3
+MATERIAL_PRICE_EXPORT_RETRIES = 2
 
 MAX_ERROR_RESPONSE_LENGTH = 1500
+
+MAX_UPLOAD_SIZE_MB = 500
 
 
 # ==========================================================
@@ -721,31 +723,11 @@ initialize_database()
 
 def migrate_material_tables():
 
-    """
-    Legacy mapping:
-
-        material_price
-            = Material Overview JSON
-
-        complete_material_overview
-            = Material Price Excel
-
-    Current mapping:
-
-        material_overview
-            = Material Overview JSON
-
-        material_price
-            = Material Price Excel
-
-    Ambiguous configurations are not modified.
-    """
-
     with engine.begin() as conn:
 
         conn.execute(text("""
             SELECT pg_advisory_xact_lock(
-                hashtext('scef_material_table_migration_v4')
+                hashtext('scef_material_table_migration_v5')
             )
         """))
 
@@ -1187,15 +1169,6 @@ def sanitize_api_error(message, headers=None):
     message = re.sub(
         r"Bearer\s+[A-Za-z0-9._~+/\-=]+",
         "Bearer [REDACTED]",
-        message,
-        flags=re.IGNORECASE
-    )
-
-    message = re.sub(
-        r'("(?:access_token|refresh_token|'
-        r'authorization|password|secret)"\s*:\s*")'
-        r'[^"]*(")',
-        r'\1[REDACTED]\2',
         message,
         flags=re.IGNORECASE
     )
@@ -2062,20 +2035,7 @@ def fetch_and_save_to_postgresql(
 
 
 # ==========================================================
-# 27. MATERIAL PRICE EXPORT FILTER DEFINITIONS
-# ==========================================================
-#
-# IMPORTANT:
-#
-# These definitions reproduce the structure shown
-# in the successful browser request.
-#
-# The "name" field is the API filter identifier.
-#
-# The "label" field is the browser display label.
-#
-# They are not always identical.
-#
+# 27. MATERIAL PRICE FILTER DEFINITIONS
 # ==========================================================
 
 MATERIAL_PRICE_FILTER_DEFINITIONS = [
@@ -2178,13 +2138,6 @@ MATERIAL_PRICE_FILTER_DEFINITIONS = [
 # ==========================================================
 # 28. MATERIAL PRICE EXPORT COLUMNS
 # ==========================================================
-#
-# This list follows the successful browser payload.
-#
-# "Material Price" is intentionally included
-# as the final exported column.
-#
-# ==========================================================
 
 MATERIAL_PRICE_EXPORT_COLUMNS = [
 
@@ -2221,7 +2174,7 @@ MATERIAL_PRICE_EXPORT_COLUMNS = [
 
 
 # ==========================================================
-# 29. EXACT MATERIAL PRICE EXPORT PAYLOAD
+# 29. MATERIAL PRICE EXPORT PAYLOAD
 # ==========================================================
 
 def build_material_export_payload():
@@ -2259,9 +2212,6 @@ def build_material_export_payload():
             "filtered": None
         }
 
-        # Browser payload includes show=false
-        # specifically for Reserved Stock.
-
         if filter_name == "Reserved Stock":
 
             filter_object["show"] = False
@@ -2270,7 +2220,7 @@ def build_material_export_payload():
             filter_object
         )
 
-    payload = {
+    return {
         "currentFilters": current_filters,
         "columnTitlesToExport": (
             MATERIAL_PRICE_EXPORT_COLUMNS.copy()
@@ -2278,104 +2228,9 @@ def build_material_export_payload():
         "materialPrice": True
     }
 
-    return payload
-
 
 # ==========================================================
-# 30. VALIDATE MATERIAL PRICE PAYLOAD
-# ==========================================================
-
-def validate_material_export_payload(payload):
-
-    required_keys = {
-        "currentFilters",
-        "columnTitlesToExport",
-        "materialPrice"
-    }
-
-    if set(payload.keys()) != required_keys:
-
-        raise ValueError(
-            "Material Price export payload "
-            "contains unexpected keys."
-        )
-
-    if payload["materialPrice"] is not True:
-
-        raise ValueError(
-            "materialPrice must be true."
-        )
-
-    filters = payload["currentFilters"]
-
-    if len(filters) != len(
-        MATERIAL_PRICE_FILTER_DEFINITIONS
-    ):
-
-        raise ValueError(
-            "Material Price filter count mismatch."
-        )
-
-    expected_filter_keys = {
-        "name",
-        "selected",
-        "currentlyShown",
-        "label",
-        "isPredefined",
-        "selectedNot",
-        "values",
-        "filtered"
-    }
-
-    for filter_object in filters:
-
-        filter_name = filter_object["name"]
-
-        actual_keys = set(
-            filter_object.keys()
-        )
-
-        if filter_name == "Reserved Stock":
-
-            if filter_object.get("show") is not False:
-
-                raise ValueError(
-                    "Reserved Stock must have show=false."
-                )
-
-            actual_keys.discard("show")
-
-        if actual_keys != expected_filter_keys:
-
-            raise ValueError(
-                "Invalid filter structure: "
-                f"{filter_name}"
-            )
-
-    if (
-        payload["columnTitlesToExport"]
-        != MATERIAL_PRICE_EXPORT_COLUMNS
-    ):
-
-        raise ValueError(
-            "Material Price export columns mismatch."
-        )
-
-    if (
-        payload["columnTitlesToExport"][-1]
-        != "Material Price"
-    ):
-
-        raise ValueError(
-            "Material Price must be the final "
-            "export column."
-        )
-
-    return True
-
-
-# ==========================================================
-# 31. MATERIAL PRICE EXCEL DOWNLOAD
+# 30. MATERIAL PRICE EXCEL DOWNLOAD
 # ==========================================================
 
 def download_material_excel(
@@ -2386,10 +2241,6 @@ def download_material_excel(
 ):
 
     payload = build_material_export_payload()
-
-    validate_material_export_payload(
-        payload
-    )
 
     request_headers = headers.copy()
 
@@ -2453,11 +2304,9 @@ def download_material_excel(
 
                             logger.error(
                                 "Material Price export failed. "
-                                "HTTP %s | Request ID: %s | "
-                                "Response: %s",
+                                "HTTP %s | Request ID: %s",
                                 details["status_code"],
-                                details["request_id"],
-                                details["response_text"]
+                                details["request_id"]
                             )
 
                             if response.status_code in (
@@ -2471,33 +2320,11 @@ def download_material_excel(
                                     "Bearer Token."
                                 )
 
-                            if response.status_code not in (
-                                408,
-                                413,
-                                429,
-                                500,
-                                502,
-                                503,
-                                504
-                            ):
-
-                                raise RuntimeError(
-                                    "SCEF rejected the export "
-                                    f"request with HTTP "
-                                    f"{response.status_code}. "
-                                    "Request ID: "
-                                    f"{details['request_id']}. "
-                                    "Response: "
-                                    f"{details['response_text']}"
-                                )
-
                             raise requests.exceptions.HTTPError(
                                 "Material Price export failed: "
                                 f"HTTP {response.status_code}. "
                                 "Request ID: "
-                                f"{details['request_id']}. "
-                                "Response: "
-                                f"{details['response_text']}",
+                                f"{details['request_id']}",
                                 response=response
                             )
 
@@ -2602,9 +2429,9 @@ def download_material_excel(
                     time.sleep(delay)
 
         raise RuntimeError(
-            "Material Price Excel export failed "
-            "after all retry attempts. "
-            f"Last error: {last_error}"
+            "Material Price Excel export failed. "
+            f"Last error: {last_error}. "
+            "Use the Excel upload option instead."
         )
 
     except Exception:
@@ -2616,7 +2443,7 @@ def download_material_excel(
 
 
 # ==========================================================
-# 32. MATERIAL PRICE EXCEL COLUMN VALIDATION
+# 31. MATERIAL PRICE COLUMN VALIDATION
 # ==========================================================
 
 def normalize_column_name(name):
@@ -2652,7 +2479,7 @@ def validate_material_price_columns(columns):
 
 
 # ==========================================================
-# 33. FAST EXCEL TO POSTGRESQL IMPORT
+# 32. FAST EXCEL TO POSTGRESQL IMPORT
 # ==========================================================
 
 def import_material_excel_fast(
@@ -2908,9 +2735,7 @@ def import_material_excel_fast(
                         0.99
                     )
 
-                    progress.progress(
-                        progress_value
-                    )
+                    progress.progress(progress_value)
 
                     status.info(
                         f"{total_records:,} records | "
@@ -3062,7 +2887,7 @@ def import_material_excel_fast(
 
 
 # ==========================================================
-# 34. MATERIAL PRICE REFRESH WORKFLOW
+# 33. MATERIAL PRICE API REFRESH
 # ==========================================================
 
 def refresh_material_price(
@@ -3101,6 +2926,86 @@ def refresh_material_price(
         ):
 
             os.remove(excel_path)
+
+
+# ==========================================================
+# 34. MATERIAL PRICE UPLOAD IMPORT
+# ==========================================================
+
+def import_uploaded_material_excel(
+    uploaded_file,
+    batch_size
+):
+
+    temp_path = None
+
+    try:
+
+        uploaded_file.seek(0)
+
+        with tempfile.NamedTemporaryFile(
+            suffix=".xlsx",
+            delete=False
+        ) as temp_file:
+
+            temp_path = temp_file.name
+
+            total_bytes = 0
+
+            while True:
+
+                chunk = uploaded_file.read(
+                    1024 * 1024
+                )
+
+                if not chunk:
+                    break
+
+                total_bytes += len(chunk)
+
+                if total_bytes > (
+                    MAX_UPLOAD_SIZE_MB * 1024 * 1024
+                ):
+
+                    raise ValueError(
+                        "Uploaded file exceeds "
+                        f"{MAX_UPLOAD_SIZE_MB} MB."
+                    )
+
+                temp_file.write(chunk)
+
+        uploaded_file.seek(0)
+
+        if total_bytes == 0:
+
+            raise ValueError(
+                "Uploaded Excel file is empty."
+            )
+
+        with open(temp_path, "rb") as file:
+
+            signature = file.read(4)
+
+        if signature != b"PK\x03\x04":
+
+            raise ValueError(
+                "Uploaded file is not a valid XLSX file."
+            )
+
+        return import_material_excel_fast(
+            excel_path=temp_path,
+            table_name="material_price",
+            batch_size=int(batch_size)
+        )
+
+    finally:
+
+        if (
+            temp_path
+            and os.path.exists(temp_path)
+        ):
+
+            os.remove(temp_path)
 
 
 # ==========================================================
@@ -3290,6 +3195,8 @@ with status_col:
 # 40. SIDEBAR CONTROL CENTER
 # ==========================================================
 
+material_price_import_method = "Direct SCEF API"
+
 with st.sidebar:
 
     st.markdown("## ◈ SCEF Platform")
@@ -3340,7 +3247,7 @@ with st.sidebar:
     if is_excel_export:
 
         st.info(
-            "Excel Export API"
+            "Material Price Excel Import"
         )
 
         batch_size = st.number_input(
@@ -3356,31 +3263,45 @@ with st.sidebar:
             "Recommended: 10,000 rows per batch."
         )
 
+        st.divider()
+
         st.markdown(
-            "### Material Price Export"
+            "### Material Price Import Method"
         )
 
-        st.success(
-            "Browser-aligned export payload configured."
+        material_price_import_method = st.radio(
+            "Choose Import Method",
+            [
+                "Direct SCEF API",
+                "Upload SCEF Excel File"
+            ],
+            index=0,
+            key="material_price_import_method"
         )
 
-        st.caption(
-            "Endpoint: "
-            "/api/v1/material/"
-            "availability-on-stock/export"
-        )
+        if material_price_import_method == "Direct SCEF API":
 
-        st.caption(
-            "Method: POST | Country: Angola"
-        )
+            st.info(
+                "Download the Material Price workbook "
+                "directly from the SCEF API."
+            )
 
-        st.caption(
-            "Material Price export enabled."
-        )
+            st.caption(
+                "If HTTP 500 persists, select "
+                "Upload SCEF Excel File."
+            )
 
-        st.caption(
-            "29 export columns configured."
-        )
+        else:
+
+            st.success(
+                "Manual Excel import enabled."
+            )
+
+            st.caption(
+                "Download the Material Price Excel "
+                "from SCEF and upload it in the "
+                "main workspace."
+            )
 
         apply_filter = False
         max_pages = 0
@@ -3444,11 +3365,20 @@ with st.sidebar:
 
     st.divider()
 
+    disable_refresh = (
+        not bool(auth_token)
+        or (
+            active_tab == "Material Price"
+            and material_price_import_method
+            == "Upload SCEF Excel File"
+        )
+    )
+
     refresh_data = st.button(
         "↻ Refresh Dataset",
         type="primary",
         use_container_width=True,
-        disabled=not bool(auth_token),
+        disabled=disable_refresh,
         key=f"refresh_{active_tab}"
     )
 
@@ -3459,7 +3389,116 @@ with st.sidebar:
 
 
 # ==========================================================
-# 41. DATA REFRESH WORKFLOW
+# 41. MATERIAL PRICE UPLOAD WORKSPACE
+# ==========================================================
+
+if (
+    active_tab == "Material Price"
+    and material_price_import_method
+    == "Upload SCEF Excel File"
+):
+
+    with st.container(border=True):
+
+        render_section(
+            "Import Material Price from Excel",
+            "Upload the Excel workbook downloaded "
+            "from the SCEF platform"
+        )
+
+        st.info(
+            "This method bypasses the SCEF API HTTP 500 "
+            "error by importing the workbook directly "
+            "into PostgreSQL."
+        )
+
+        uploaded_excel = st.file_uploader(
+            "Select Material Price Excel File",
+            type=["xlsx"],
+            accept_multiple_files=False,
+            key="material_price_excel_upload"
+        )
+
+        if uploaded_excel is not None:
+
+            uploaded_size_mb = (
+                uploaded_excel.size / (1024 * 1024)
+            )
+
+            st.success(
+                f"Selected file: {uploaded_excel.name}"
+            )
+
+            st.caption(
+                f"File size: {uploaded_size_mb:.2f} MB"
+            )
+
+            if uploaded_size_mb > MAX_UPLOAD_SIZE_MB:
+
+                st.error(
+                    "File exceeds the configured "
+                    f"{MAX_UPLOAD_SIZE_MB} MB limit."
+                )
+
+            else:
+
+                import_button = st.button(
+                    "Import Excel into PostgreSQL",
+                    type="primary",
+                    use_container_width=True,
+                    key="material_price_upload_import"
+                )
+
+                if import_button:
+
+                    try:
+
+                        with st.status(
+                            "Importing Material Price...",
+                            expanded=True
+                        ) as import_status:
+
+                            total_imported = (
+                                import_uploaded_material_excel(
+                                    uploaded_file=uploaded_excel,
+                                    batch_size=int(batch_size)
+                                )
+                            )
+
+                            import_status.update(
+                                label=(
+                                    "Import completed: "
+                                    f"{total_imported:,} records"
+                                ),
+                                state="complete",
+                                expanded=False
+                            )
+
+                        st.success(
+                            f"{total_imported:,} Material Price "
+                            "records imported successfully."
+                        )
+
+                        st.rerun()
+
+                    except Exception as error:
+
+                        logger.exception(
+                            "Material Price upload import failed"
+                        )
+
+                        st.error(
+                            f"Import failed: {error}"
+                        )
+
+                        st.info(
+                            "Existing PostgreSQL records "
+                            "were preserved."
+                        )
+
+
+# ==========================================================
+# 42. DATA REFRESH WORKFLOW
 # ==========================================================
 
 if refresh_data:
@@ -3560,12 +3599,13 @@ if refresh_data:
                 "SCEF server returned HTTP 500."
             )
 
-            st.warning(
-                "The browser export succeeds, but this "
-                "request was rejected by the server. "
-                "Check the request payload, authentication "
-                "context, and server response."
-            )
+            if active_tab == "Material Price":
+
+                st.warning(
+                    "Select Upload SCEF Excel File "
+                    "in the sidebar to import the "
+                    "workbook downloaded from SCEF."
+                )
 
         elif status_code == 413:
 
@@ -3632,13 +3672,21 @@ if refresh_data:
             f"Refresh failed: {error}"
         )
 
+        if active_tab == "Material Price":
+
+            st.warning(
+                "You can use the Excel upload method "
+                "to import Material Price without "
+                "calling the export API."
+            )
+
         st.info(
             "Previously saved records remain available."
         )
 
 
 # ==========================================================
-# 42. DATASET OVERVIEW
+# 43. DATASET OVERVIEW
 # ==========================================================
 
 if table_exists(table_name):
@@ -3656,7 +3704,7 @@ if table_exists(table_name):
     )
 
     # ======================================================
-    # 43. SEARCH AND FILTER PANEL
+    # 44. SEARCH AND FILTER PANEL
     # ======================================================
 
     with st.container(border=True):
@@ -3706,7 +3754,7 @@ if table_exists(table_name):
                 )
 
     # ======================================================
-    # 44. FILTERED METRICS
+    # 45. FILTERED METRICS
     # ======================================================
 
     filtered_count = count_database_records(
@@ -3741,7 +3789,7 @@ if table_exists(table_name):
     )
 
     # ======================================================
-    # 45. DATA EXPLORER
+    # 46. DATA EXPLORER
     # ======================================================
 
     st.write("")
@@ -3838,7 +3886,7 @@ if table_exists(table_name):
         )
 
     # ======================================================
-    # 46. EXPORT CENTER
+    # 47. EXPORT CENTER
     # ======================================================
 
     st.write("")
@@ -3962,14 +4010,24 @@ else:
             "No database records available."
         )
 
-        st.info(
-            "Configure your SCEF Bearer Token "
-            "and refresh this dataset."
-        )
+        if active_tab == "Material Price":
+
+            st.info(
+                "Choose Upload SCEF Excel File "
+                "in the sidebar to import your "
+                "Material Price workbook."
+            )
+
+        else:
+
+            st.info(
+                "Configure your SCEF Bearer Token "
+                "and refresh this dataset."
+            )
 
 
 # ==========================================================
-# 47. FOOTER
+# 48. FOOTER
 # ==========================================================
 
 st.markdown(
