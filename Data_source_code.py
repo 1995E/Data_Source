@@ -2724,7 +2724,7 @@ def import_material_excel_fast(
                 continue
 
             if all(
-                value is None
+            value is None
                 for value in row
             ):
 
@@ -2734,7 +2734,7 @@ def import_material_excel_fast(
 
             selected_values = []
 
-            for position in selected_positions:                  row[position]
+            for position in selected_positions: 
                     if position < len(row)
                     else None
                 )
