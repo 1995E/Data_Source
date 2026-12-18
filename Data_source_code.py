@@ -350,19 +350,7 @@ def render_status(label, online=True):
 # 4. DATABASE CONFIGURATION
 # ==========================================================
 
-DATABASE_URL = st.secrets.get(
-    "DATABASE_URL",
-    ""
-)
-
-if not DATABASE_URL:
-
-    st.error(
-        "DATABASE_URL is missing from Streamlit Secrets."
-    )
-
-    st.stop()
-
+DATABASE_URL = st.secrets["DATABASE_URL"]
 
 PAGE_SIZE = 1000
 CSV_BATCH_SIZE = 5000
@@ -378,11 +366,9 @@ MAX_API_RETRIES = 3
 MIN_API_BATCH_SIZE = 100
 
 MAX_TRACKING_WO_BATCH_SIZE = 10000
-MAX_TRACKING_PR_BATCH_SIZE = 10000
-MAX_TRACKING_PO_BATCH_SIZE = 10000
 
-MAX_MATERIAL_OVERVIEW_BATCH_SIZE = 100000
-DEFAULT_MATERIAL_OVERVIEW_BATCH_SIZE = 2000
+# NEW: TRACKING PR CONFIGURATION
+MAX_TRACKING_PR_BATCH_SIZE = 10000
 
 MAX_STANDARD_BATCH_SIZE = 100000
 
@@ -457,7 +443,6 @@ CONFIG = {
 
     # ======================================================
     # MATERIAL OVERVIEW
-    # NEW DATABASE TABLE: material_overview
     # ======================================================
 
     "Material Overview": {
@@ -466,28 +451,25 @@ CONFIG = {
 
         "endpoint": (
             API_BASE_URL
-            + "/api/v1/material/availability-on-stock"
+            + "/api/v1/material/"
+            "availability-on-stock/export"
         ),
 
-        "table": "material_overview",
+        "table": "complete_material_overview",
 
         "button": "Refresh Material Overview",
 
         "token_secret": (
-            "SCEF_MATERIAL_OVERVIEW_BEARER_TOKEN"
+            "SCEF_COMPLETE_MATERIAL_BEARER_TOKEN"
         ),
 
-        "default_batch_size": (
-            DEFAULT_MATERIAL_OVERVIEW_BATCH_SIZE
-        ),
+        "default_batch_size": EXCEL_BATCH_SIZE,
 
-        "max_batch_size": (
-            MAX_MATERIAL_OVERVIEW_BATCH_SIZE
-        ),
+        "max_batch_size": MAX_EXCEL_BATCH_SIZE,
 
         "default_filter": None,
 
-        "response_type": "json"
+        "response_type": "excel"
     },
 
     # ======================================================
@@ -525,7 +507,7 @@ CONFIG = {
     },
 
     # ======================================================
-    # TRACKING PR
+    # NEW TAB: TRACKING PR
     # ======================================================
 
     "Tracking PR": {
@@ -552,68 +534,6 @@ CONFIG = {
         "default_filter": None,
 
         "response_type": "json"
-    },
-
-    # ======================================================
-    # TRACKING PO
-    # ======================================================
-
-    "Tracking PO": {
-
-        "title": "SCEF Tracking Purchase Orders",
-
-        "endpoint": (
-            API_BASE_URL
-            + "/api/v1/po/tracking-for-po"
-        ),
-
-        "table": "tracking_po",
-
-        "button": "Refresh Tracking PO",
-
-        "token_secret": (
-            "SCEF_TRACKING_PO_BEARER_TOKEN"
-        ),
-
-        "default_batch_size": 2000,
-
-        "max_batch_size": MAX_TRACKING_PO_BATCH_SIZE,
-
-        "default_filter": None,
-
-        "response_type": "json"
-    },
-
-    # ======================================================
-    # MATERIAL PRICE
-    # NEW DATABASE TABLE: material_price
-    # ======================================================
-
-    "Material Price": {
-
-        "title": "SCEF Material Price",
-
-        "endpoint": (
-            API_BASE_URL
-            + "/api/v1/material/"
-            "availability-on-stock/export"
-        ),
-
-        "table": "material_price",
-
-        "button": "Refresh Material Price",
-
-        "token_secret": (
-            "SCEF_MATERIAL_PRICE_BEARER_TOKEN"
-        ),
-
-        "default_batch_size": EXCEL_BATCH_SIZE,
-
-        "max_batch_size": MAX_EXCEL_BATCH_SIZE,
-
-        "default_filter": None,
-
-        "response_type": "excel"
     }
 }
 
@@ -646,11 +566,11 @@ def get_api_token(config):
 
 ALLOWED_TABLES = {
     "tracking_wo",
-    "material_overview",
+    "complete_material_overview",
     "planned_orders",
-    "tracking_pr",
-    "tracking_po",
-    "material_price"
+
+    # NEW
+    "tracking_pr"
 }
 
 
@@ -714,7 +634,7 @@ def get_database_size():
 
 
 # ==========================================================
-# 8. INITIALIZE DATABASE AND MIGRATE TABLE NAMES
+# 8. INITIALIZE DATABASE
 # ==========================================================
 
 def initialize_database():
@@ -733,167 +653,7 @@ def initialize_database():
         """))
 
 
-def migrate_material_tables():
-
-    """
-    Previous mapping:
-        material_price
-            -> JSON Material Overview data
-
-        complete_material_overview
-            -> Excel Material Price data
-
-    New mapping:
-        material_overview
-            -> JSON Material Overview data
-
-        material_price
-            -> Excel Material Price data
-
-    The migration is transactional and only proceeds
-    when the existing table configuration is unambiguous.
-    """
-
-    with engine.begin() as conn:
-
-        conn.execute(text("""
-            SELECT pg_advisory_xact_lock(
-                hashtext('scef_material_table_migration_v2')
-            )
-        """))
-
-        def exists(name):
-
-            result = conn.execute(
-                text("""
-                    SELECT to_regclass(
-                        format('%I.%I', current_schema(), :name)
-                    )
-                """),
-                {"name": name}
-            ).scalar()
-
-            return result is not None
-
-        old_json_exists = exists("material_price")
-        old_excel_exists = exists("complete_material_overview")
-        new_overview_exists = exists("material_overview")
-
-        # Already migrated.
-        if new_overview_exists and not old_excel_exists:
-            return "already_migrated"
-
-        # Nothing exists yet.
-        if (
-            not old_json_exists
-            and not old_excel_exists
-            and not new_overview_exists
-        ):
-            return "new_database"
-
-        # Destination conflicts: do not overwrite anything.
-        if new_overview_exists and old_excel_exists:
-            raise RuntimeError(
-                "Migration conflict: material_overview "
-                "and complete_material_overview both exist. "
-                "Review the existing tables before migration."
-            )
-
-        # Old JSON exists but old Excel does not.
-        # Rename JSON only, leaving Material Price empty.
-        if (
-            old_json_exists
-            and not old_excel_exists
-            and not new_overview_exists
-        ):
-
-            conn.execute(text("""
-                ALTER TABLE "material_price"
-                RENAME TO "material_overview"
-            """))
-
-            conn.execute(text("""
-                UPDATE refresh_history
-                SET table_name = 'material_overview'
-                WHERE table_name = 'material_price'
-            """))
-
-            return "overview_migrated"
-
-        # Old Excel exists but old JSON does not.
-        if (
-            old_excel_exists
-            and not old_json_exists
-            and not new_overview_exists
-        ):
-
-            conn.execute(text("""
-                ALTER TABLE "complete_material_overview"
-                RENAME TO "material_price"
-            """))
-
-            conn.execute(text("""
-                UPDATE refresh_history
-                SET table_name = 'material_price'
-                WHERE table_name = 'complete_material_overview'
-            """))
-
-            return "price_migrated"
-
-        # Both old tables exist.
-        if (
-            old_json_exists
-            and old_excel_exists
-            and not new_overview_exists
-        ):
-
-            conn.execute(text("""
-                ALTER TABLE "material_price"
-                RENAME TO "material_overview"
-            """))
-
-            conn.execute(text("""
-                ALTER TABLE "complete_material_overview"
-                RENAME TO "material_price"
-            """))
-
-            # Update history without colliding names.
-            conn.execute(text("""
-                UPDATE refresh_history
-                SET table_name = CASE
-                    WHEN table_name = 'material_price'
-                        THEN 'material_overview'
-                    WHEN table_name = 'complete_material_overview'
-                        THEN 'material_price'
-                    ELSE table_name
-                END
-                WHERE table_name IN (
-                    'material_price',
-                    'complete_material_overview'
-                )
-            """))
-
-            return "both_migrated"
-
-        raise RuntimeError(
-            "Unexpected material table configuration. "
-            "Migration stopped without modifying tables."
-        )
-
-
 initialize_database()
-
-try:
-
-    migration_status = migrate_material_tables()
-
-except Exception as error:
-
-    st.error(
-        f"PostgreSQL material table migration failed: {error}"
-    )
-
-    st.stop()
 
 
 # ==========================================================
@@ -1348,6 +1108,8 @@ def fast_copy_rows(
         for col in columns
     )
 
+    # PSYCOPG 3
+
     if hasattr(cursor, "copy"):
 
         copy_sql = (
@@ -1370,6 +1132,8 @@ def fast_copy_rows(
 
         return len(rows)
 
+    # PSYCOPG2
+
     if hasattr(cursor, "copy_expert"):
 
         buffer = io.StringIO()
@@ -1379,6 +1143,9 @@ def fast_copy_rows(
             quoting=csv.QUOTE_MINIMAL,
             lineterminator="\n"
         )
+
+        # Quote all non-NULL values so literal \N
+        # cannot be mistaken for SQL NULL.
 
         for row in rows:
 
@@ -1408,7 +1175,8 @@ def fast_copy_rows(
         return len(rows)
 
     raise RuntimeError(
-        "PostgreSQL COPY is not supported."
+        "PostgreSQL COPY is not supported "
+        "by the configured database driver."
     )
 
 
@@ -1629,6 +1397,9 @@ def fetch_api_page(
     retry_number = 0
 
     while True:
+
+        # Compatible with Tracking WO, Tracking PR,
+        # and MRP Review API payloads.
 
         payload = {
             "apiName": None,
@@ -1963,6 +1734,10 @@ def fetch_and_save_to_postgresql(
                     extraction_complete = True
                     break
 
+                # A short page may indicate the final page.
+                # Request the next offset to confirm when
+                # the API does not provide a total count.
+
                 if delay > 0:
 
                     time.sleep(delay)
@@ -2003,7 +1778,7 @@ def fetch_and_save_to_postgresql(
 
 
 # ==========================================================
-# 22. MATERIAL PRICE EXPORT PAYLOAD
+# 22. MATERIAL OVERVIEW EXPORT PAYLOAD
 # ==========================================================
 
 def build_material_export_payload():
@@ -2117,7 +1892,7 @@ def build_material_export_payload():
 
 
 # ==========================================================
-# 23. DOWNLOAD MATERIAL PRICE EXCEL
+# 23. DOWNLOAD MATERIAL EXCEL
 # ==========================================================
 
 def download_material_excel(
@@ -2157,7 +1932,8 @@ def download_material_excel(
                 try:
 
                     status_placeholder.info(
-                        "Downloading SCEF Material Price..."
+                        "Downloading SCEF "
+                        "Material Overview..."
                     )
 
                     with session.post(
@@ -2217,7 +1993,8 @@ def download_material_excel(
                     if downloaded_bytes == 0:
 
                         raise ValueError(
-                            "Downloaded Excel file is empty."
+                            "Downloaded Excel file "
+                            "is empty."
                         )
 
                     with open(
@@ -2332,7 +2109,8 @@ def import_material_excel_fast(
         if not workbook.sheetnames:
 
             raise ValueError(
-                "Excel workbook contains no worksheets."
+                "Excel workbook contains "
+                "no worksheets."
             )
 
         worksheet = workbook.worksheets[0]
@@ -2413,7 +2191,8 @@ def import_material_excel_fast(
         )
 
         status.info(
-            "Importing Material Price into PostgreSQL..."
+            "Importing Material Overview "
+            "into PostgreSQL..."
         )
 
         for row in rows_iterator:
@@ -2637,7 +2416,7 @@ def import_material_excel_fast(
             )
 
         status.success(
-            "Material Price imported successfully. "
+            "Material Overview imported successfully. "
             f"{total_records:,} records | "
             f"{elapsed:,.1f} seconds."
         )
@@ -2674,10 +2453,10 @@ def import_material_excel_fast(
 
 
 # ==========================================================
-# 25. MATERIAL PRICE REFRESH WORKFLOW
+# 25. MATERIAL OVERVIEW REFRESH WORKFLOW
 # ==========================================================
 
-def refresh_material_price(
+def refresh_material_overview(
     url,
     headers,
     country,
@@ -2815,15 +2594,15 @@ st.markdown(
 # 28. NAVIGATION
 # ==========================================================
 
+# UPDATED: TRACKING PR ADDED
+
 active_tab = st.segmented_control(
     "Workspace",
     [
         "Tracking WO",
         "Material Overview",
         "MRP Review",
-        "Tracking PR",
-        "Tracking PO",
-        "Material Price"
+        "Tracking PR"
     ],
     default="Tracking WO",
     label_visibility="collapsed"
@@ -2973,21 +2752,6 @@ with st.sidebar:
 
     else:
 
-        if active_tab == "Material Overview":
-
-            st.info(
-                "Material Overview JSON API"
-            )
-
-            st.caption(
-                "Endpoint: "
-                "/api/v1/material/availability-on-stock"
-            )
-
-            st.caption(
-                "Request method: POST | Country: Angola"
-            )
-
         apply_filter = st.toggle(
             "Apply Default Filter",
             value=False,
@@ -3063,7 +2827,7 @@ if refresh_data:
 
             if is_excel_export:
 
-                total_saved = refresh_material_price(
+                total_saved = refresh_material_overview(
                     url=api_url,
                     headers=headers,
                     country=country,
@@ -3188,7 +2952,7 @@ if table_exists(table_name):
             search_term = st.text_input(
                 "Search Records",
                 placeholder=(
-                    "Search WO, PR, PO, material, plant, "
+                    "Search WO, PR, material, plant, "
                     "description or other fields..."
                 ),
                 key=f"search_{active_tab}"
