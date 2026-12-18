@@ -389,6 +389,26 @@ MAX_STANDARD_BATCH_SIZE = 100000
 PROGRESS_UPDATE_INTERVAL = 2.0
 
 
+# ==========================================================
+# 4.1 MATERIAL PRICE CONFIGURATION
+# ==========================================================
+
+MATERIAL_PRICE_COLUMNS = [
+    "Material n°",
+    "Item Price",
+    "Stock Value",
+    "Valuation Type"
+]
+
+ALLOWED_VALUATION_TYPES = {
+    "BLOC-17",
+    "BLOC-17/06",
+    "BLOC-20",
+    "BLOC32",
+    "BLOC-48"
+}
+
+
 @st.cache_resource
 def get_engine(database_url):
 
@@ -425,10 +445,6 @@ COUNTRY = "Angola"
 
 CONFIG = {
 
-    # ======================================================
-    # TRACKING WO
-    # ======================================================
-
     "Tracking WO": {
 
         "title": "SCEF Tracking Work Orders",
@@ -454,11 +470,6 @@ CONFIG = {
 
         "response_type": "json"
     },
-
-    # ======================================================
-    # MATERIAL OVERVIEW
-    # NEW DATABASE TABLE: material_overview
-    # ======================================================
 
     "Material Overview": {
 
@@ -490,10 +501,6 @@ CONFIG = {
         "response_type": "json"
     },
 
-    # ======================================================
-    # MRP REVIEW
-    # ======================================================
-
     "MRP Review": {
 
         "title": "SCEF Planned Orders",
@@ -524,10 +531,6 @@ CONFIG = {
         "response_type": "json"
     },
 
-    # ======================================================
-    # TRACKING PR
-    # ======================================================
-
     "Tracking PR": {
 
         "title": "SCEF Tracking Purchase Requisitions",
@@ -554,10 +557,6 @@ CONFIG = {
         "response_type": "json"
     },
 
-    # ======================================================
-    # TRACKING PO
-    # ======================================================
-
     "Tracking PO": {
 
         "title": "SCEF Tracking Purchase Orders",
@@ -583,11 +582,6 @@ CONFIG = {
 
         "response_type": "json"
     },
-
-    # ======================================================
-    # MATERIAL PRICE
-    # NEW DATABASE TABLE: material_price
-    # ======================================================
 
     "Material Price": {
 
@@ -735,25 +729,6 @@ def initialize_database():
 
 def migrate_material_tables():
 
-    """
-    Previous mapping:
-        material_price
-            -> JSON Material Overview data
-
-        complete_material_overview
-            -> Excel Material Price data
-
-    New mapping:
-        material_overview
-            -> JSON Material Overview data
-
-        material_price
-            -> Excel Material Price data
-
-    The migration is transactional and only proceeds
-    when the existing table configuration is unambiguous.
-    """
-
     with engine.begin() as conn:
 
         conn.execute(text("""
@@ -779,11 +754,9 @@ def migrate_material_tables():
         old_excel_exists = exists("complete_material_overview")
         new_overview_exists = exists("material_overview")
 
-        # Already migrated.
         if new_overview_exists and not old_excel_exists:
             return "already_migrated"
 
-        # Nothing exists yet.
         if (
             not old_json_exists
             and not old_excel_exists
@@ -791,16 +764,12 @@ def migrate_material_tables():
         ):
             return "new_database"
 
-        # Destination conflicts: do not overwrite anything.
         if new_overview_exists and old_excel_exists:
             raise RuntimeError(
                 "Migration conflict: material_overview "
-                "and complete_material_overview both exist. "
-                "Review the existing tables before migration."
+                "and complete_material_overview both exist."
             )
 
-        # Old JSON exists but old Excel does not.
-        # Rename JSON only, leaving Material Price empty.
         if (
             old_json_exists
             and not old_excel_exists
@@ -820,7 +789,6 @@ def migrate_material_tables():
 
             return "overview_migrated"
 
-        # Old Excel exists but old JSON does not.
         if (
             old_excel_exists
             and not old_json_exists
@@ -840,7 +808,6 @@ def migrate_material_tables():
 
             return "price_migrated"
 
-        # Both old tables exist.
         if (
             old_json_exists
             and old_excel_exists
@@ -857,7 +824,6 @@ def migrate_material_tables():
                 RENAME TO "material_price"
             """))
 
-            # Update history without colliding names.
             conn.execute(text("""
                 UPDATE refresh_history
                 SET table_name = CASE
@@ -876,8 +842,7 @@ def migrate_material_tables():
             return "both_migrated"
 
         raise RuntimeError(
-            "Unexpected material table configuration. "
-            "Migration stopped without modifying tables."
+            "Unexpected material table configuration."
         )
 
 
@@ -2035,7 +2000,8 @@ def build_material_export_payload():
         "Min",
         "Max",
         "Deletion status",
-        "Material Regime"
+        "Material Regime",
+        "Valuation Type"
     ]
 
     predefined_filters = {
@@ -2065,6 +2031,11 @@ def build_material_export_payload():
                 "Unknown MRP type"
             ]
 
+        # Valuation Type filtering is also enforced
+        # locally during Excel import.
+        # This ensures excluded records never enter
+        # the PostgreSQL Material Price table.
+
         current_filters.append({
             "name": name,
             "selected": selected,
@@ -2078,40 +2049,9 @@ def build_material_export_payload():
             "filtered": None
         })
 
-    columns_to_export = [
-        "Material n°",
-        "Material description",
-        "Manufacturer name",
-        "Manufacturer P/N",
-        "Material group",
-        "Material discipline",
-        "Unit",
-        "Material Regime",
-        "Criticality",
-        "Plant code",
-        "Plant",
-        "Critical part",
-        "Storage bin",
-        "FASD",
-        "Availability status",
-        "Blocking status",
-        "Gest",
-        "MRP Type",
-        "MRP GRP",
-        "Blocked Stock Qty",
-        "Safety",
-        "Min",
-        "Max",
-        "Stock Quantity",
-        "Item Price",
-        "Stock Value",
-        "Valuation Type",
-        "Price Controller"
-    ]
-
     return {
         "currentFilters": current_filters,
-        "columnTitlesToExport": columns_to_export,
+        "columnTitlesToExport": MATERIAL_PRICE_COLUMNS,
         "materialPrice": True
     }
 
@@ -2289,6 +2229,7 @@ def download_material_excel(
 
 # ==========================================================
 # 24. FAST EXCEL TO POSTGRESQL IMPORT
+# MODIFIED: ONLY 4 COLUMNS + 5 VALUATION TYPES
 # ==========================================================
 
 def import_material_excel_fast(
@@ -2312,6 +2253,9 @@ def import_material_excel_fast(
 
     total_records = 0
     batches = 0
+
+    scanned_records = 0
+    excluded_records = 0
 
     progress = st.progress(0)
     status = st.empty()
@@ -2352,48 +2296,67 @@ def import_material_excel_fast(
                 "Excel workbook is empty."
             )
 
-        columns = []
-        used_names = set()
+        # --------------------------------------------------
+        # NORMALIZE EXCEL COLUMN NAMES
+        # --------------------------------------------------
 
-        for index, value in enumerate(
-            header_row
-        ):
+        source_columns = []
+
+        for index, value in enumerate(header_row):
 
             column_name = (
                 str(value).strip()
                 if value is not None
-                else ""
+                else f"Unnamed_Column_{index + 1}"
             )
 
-            if not column_name:
+            source_columns.append(column_name)
 
-                column_name = (
-                    f"Unnamed_Column_{index + 1}"
-                )
+        # --------------------------------------------------
+        # VALIDATE REQUIRED MATERIAL PRICE COLUMNS
+        # --------------------------------------------------
 
-            if column_name == "_scef_row_id":
+        required_columns = MATERIAL_PRICE_COLUMNS
 
-                column_name = (
-                    "source_scef_row_id"
-                )
+        missing_columns = [
+            col
+            for col in required_columns
+            if col not in source_columns
+        ]
 
-            original_name = column_name
-            suffix = 2
+        if missing_columns:
 
-            while column_name in used_names:
+            raise ValueError(
+                "Material Price Excel is missing "
+                "required columns: "
+                + ", ".join(missing_columns)
+            )
 
-                column_name = (
-                    f"{original_name}_{suffix}"
-                )
+        # --------------------------------------------------
+        # IDENTIFY COLUMN POSITIONS
+        # --------------------------------------------------
 
-                suffix += 1
+        column_indexes = {
+            col: source_columns.index(col)
+            for col in required_columns
+        }
 
-            used_names.add(column_name)
-            columns.append(column_name)
+        valuation_index = column_indexes[
+            "Valuation Type"
+        ]
+
+        material_index = column_indexes[
+            "Material n°"
+        ]
+
+        # --------------------------------------------------
+        # CREATE POSTGRESQL STAGING TABLE
+        # ONLY FOUR BUSINESS COLUMNS
+        # --------------------------------------------------
 
         create_staging_table(
             staging_table,
-            columns
+            required_columns
         )
 
         staging_created = True
@@ -2413,8 +2376,13 @@ def import_material_excel_fast(
         )
 
         status.info(
-            "Importing Material Price into PostgreSQL..."
+            "Importing filtered Material Price "
+            "records into PostgreSQL..."
         )
+
+        # --------------------------------------------------
+        # PROCESS EXCEL ROWS
+        # --------------------------------------------------
 
         for row in rows_iterator:
 
@@ -2427,11 +2395,76 @@ def import_material_excel_fast(
             ):
                 continue
 
+            scanned_records += 1
+
+            # ----------------------------------------------
+            # EXTRACT VALUATION TYPE
+            # ----------------------------------------------
+
+            valuation_value = (
+                row[valuation_index]
+                if valuation_index < len(row)
+                else None
+            )
+
+            valuation_type = (
+                str(valuation_value).strip().upper()
+                if valuation_value is not None
+                else ""
+            )
+
+            # ----------------------------------------------
+            # FILTER ALLOWED VALUATION TYPES
+            # ----------------------------------------------
+
+            if valuation_type not in ALLOWED_VALUATION_TYPES:
+
+                excluded_records += 1
+
+                continue
+
+            # ----------------------------------------------
+            # VALIDATE MATERIAL NUMBER
+            # ----------------------------------------------
+
+            material_value = (
+                row[material_index]
+                if material_index < len(row)
+                else None
+            )
+
+            if (
+                material_value is None
+                or not str(material_value).strip()
+            ):
+
+                excluded_records += 1
+
+                continue
+
+            # ----------------------------------------------
+            # EXTRACT ONLY REQUIRED FOUR COLUMNS
+            # ----------------------------------------------
+
             normalized_row = []
 
-            for value in row[:len(columns)]:
+            for col in required_columns:
 
-                if value is None:
+                index = column_indexes[col]
+
+                value = (
+                    row[index]
+                    if index < len(row)
+                    else None
+                )
+
+                if col == "Valuation Type":
+
+                    normalized_row.append(
+                        valuation_type
+                    )
+
+                elif value is None:
 
                     normalized_row.append(None)
 
@@ -2463,25 +2496,20 @@ def import_material_excel_fast(
                         str(value)
                     )
 
-            if len(normalized_row) < len(columns):
-
-                normalized_row.extend(
-                    [None] * (
-                        len(columns)
-                        - len(normalized_row)
-                    )
-                )
-
             batch_rows.append(
                 tuple(normalized_row)
             )
+
+            # ----------------------------------------------
+            # POSTGRESQL BATCH INSERT
+            # ----------------------------------------------
 
             if len(batch_rows) >= batch_size:
 
                 inserted = fast_copy_rows(
                     cursor=cursor,
                     table_name=staging_table,
-                    columns=columns,
+                    columns=required_columns,
                     rows=batch_rows
                 )
 
@@ -2490,71 +2518,80 @@ def import_material_excel_fast(
 
                 batch_rows.clear()
 
-                current_time = time.monotonic()
+            # ----------------------------------------------
+            # UPDATE PROGRESS
+            # ----------------------------------------------
 
-                if (
-                    current_time
-                    - last_ui_update
-                    >= PROGRESS_UPDATE_INTERVAL
-                ):
+            current_time = time.monotonic()
 
-                    elapsed = max(
-                        current_time - start_time,
-                        0.001
+            if (
+                current_time
+                - last_ui_update
+                >= PROGRESS_UPDATE_INTERVAL
+            ):
+
+                elapsed = max(
+                    current_time - start_time,
+                    0.001
+                )
+
+                records_per_second = (
+                    total_records / elapsed
+                )
+
+                with metrics_placeholder.container():
+
+                    col1, col2, col3, col4 = (
+                        st.columns(4)
                     )
 
-                    records_per_second = (
-                        total_records / elapsed
+                    col1.metric(
+                        "Records Imported",
+                        f"{total_records:,}"
                     )
 
-                    with metrics_placeholder.container():
-
-                        col1, col2, col3, col4 = (
-                            st.columns(4)
-                        )
-
-                        col1.metric(
-                            "Records Imported",
-                            f"{total_records:,}"
-                        )
-
-                        col2.metric(
-                            "Batches Completed",
-                            f"{batches:,}"
-                        )
-
-                        col3.metric(
-                            "Batch Size",
-                            f"{batch_size:,}"
-                        )
-
-                        col4.metric(
-                            "Records / Second",
-                            f"{records_per_second:,.1f}"
-                        )
-
-                    progress_value = min(
-                        total_records / estimated_rows,
-                        0.99
+                    col2.metric(
+                        "Records Excluded",
+                        f"{excluded_records:,}"
                     )
 
-                    progress.progress(
-                        progress_value
+                    col3.metric(
+                        "Batches Completed",
+                        f"{batches:,}"
                     )
 
-                    status.info(
-                        f"{total_records:,} records | "
-                        f"{elapsed:,.1f} seconds"
+                    col4.metric(
+                        "Records / Second",
+                        f"{records_per_second:,.1f}"
                     )
 
-                    last_ui_update = current_time
+                progress_value = min(
+                    scanned_records / estimated_rows,
+                    0.99
+                )
+
+                progress.progress(
+                    progress_value
+                )
+
+                status.info(
+                    f"Scanned: {scanned_records:,} | "
+                    f"Imported: {total_records:,} | "
+                    f"Excluded: {excluded_records:,}"
+                )
+
+                last_ui_update = current_time
+
+        # --------------------------------------------------
+        # INSERT REMAINING ROWS
+        # --------------------------------------------------
 
         if batch_rows:
 
             inserted = fast_copy_rows(
                 cursor=cursor,
                 table_name=staging_table,
-                columns=columns,
+                columns=required_columns,
                 rows=batch_rows
             )
 
@@ -2563,10 +2600,15 @@ def import_material_excel_fast(
 
             batch_rows.clear()
 
+        # --------------------------------------------------
+        # VALIDATE RESULTS
+        # --------------------------------------------------
+
         if total_records == 0:
 
             raise ValueError(
-                "Excel contains no material records."
+                "No Material Price records matched "
+                "the selected valuation types."
             )
 
         cursor.execute(
@@ -2584,6 +2626,10 @@ def import_material_excel_fast(
                 "PostgreSQL record count mismatch."
             )
 
+        # --------------------------------------------------
+        # COMMIT STAGING DATA
+        # --------------------------------------------------
+
         raw_connection.commit()
 
         cursor.close()
@@ -2591,6 +2637,10 @@ def import_material_excel_fast(
 
         raw_connection.close()
         raw_connection = None
+
+        # --------------------------------------------------
+        # REPLACE MATERIAL PRICE TABLE
+        # --------------------------------------------------
 
         replace_database_table(
             staging_table=staging_table,
@@ -2622,13 +2672,13 @@ def import_material_excel_fast(
             )
 
             col2.metric(
-                "Batches Completed",
-                f"{batches:,}"
+                "Records Excluded",
+                f"{excluded_records:,}"
             )
 
             col3.metric(
-                "Batch Size",
-                f"{batch_size:,}"
+                "Batches Completed",
+                f"{batches:,}"
             )
 
             col4.metric(
@@ -2638,7 +2688,8 @@ def import_material_excel_fast(
 
         status.success(
             "Material Price imported successfully. "
-            f"{total_records:,} records | "
+            f"{total_records:,} records saved | "
+            f"{excluded_records:,} excluded | "
             f"{elapsed:,.1f} seconds."
         )
 
@@ -2966,6 +3017,27 @@ with st.sidebar:
         st.caption(
             "Recommended: 10,000 rows per batch."
         )
+
+        st.markdown(
+            "### Material Price Filters"
+        )
+
+        st.caption(
+            "Only four columns will be stored "
+            "in PostgreSQL."
+        )
+
+        st.markdown(
+            "**Allowed Valuation Types:**"
+        )
+
+        for valuation in sorted(
+            ALLOWED_VALUATION_TYPES
+        ):
+
+            st.caption(
+                f"✓ {valuation}"
+            )
 
         apply_filter = False
         max_pages = 0
