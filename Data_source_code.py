@@ -1968,10 +1968,37 @@ def fetch_and_save_to_postgresql(
 
 
 # ==========================================================
-# 22. MATERIAL PRICE EXPORT PAYLOAD
+# 22. MATERIAL PRICE CONFIGURATION AND EXPORT PAYLOAD
 # ==========================================================
 
+MATERIAL_PRICE_COLUMNS = [
+    "Material n°",
+    "Item Price",
+    "Stock Value",
+    "Valuation Type"
+]
+
+ALLOWED_VALUATION_TYPES = {
+    "BLOC-17",
+    "BLOC-17/06",
+    "BLOC-20",
+    "BLOC32",
+    "BLOC-48"
+}
+
+
 def build_material_export_payload():
+
+    """
+    Preserve the original SCEF export request.
+
+    IMPORTANT:
+    Do not reduce columnTitlesToExport to four columns.
+    Do not add Valuation Type as an API filter.
+
+    The four-column selection and valuation filtering
+    are performed locally after downloading Excel.
+    """
 
     filter_names = [
         "Material number",
@@ -2000,8 +2027,7 @@ def build_material_export_payload():
         "Min",
         "Max",
         "Deletion status",
-        "Material Regime",
-        "Valuation Type"
+        "Material Regime"
     ]
 
     predefined_filters = {
@@ -2031,33 +2057,61 @@ def build_material_export_payload():
                 "Unknown MRP type"
             ]
 
-        # Valuation Type filtering is also enforced
-        # locally during Excel import.
-        # This ensures excluded records never enter
-        # the PostgreSQL Material Price table.
-
         current_filters.append({
             "name": name,
             "selected": selected,
             "currentlyShown": 100,
             "label": name,
-            "isPredefined": (
-                name in predefined_filters
-            ),
+            "isPredefined": name in predefined_filters,
             "selectedNot": [],
             "values": None,
             "filtered": None
         })
 
+    # Original SCEF export column list.
+    # Keep this unchanged for API compatibility.
+
+    columns_to_export = [
+        "Material n°",
+        "Material description",
+        "Manufacturer name",
+        "Manufacturer P/N",
+        "Material group",
+        "Material discipline",
+        "Unit",
+        "Material Regime",
+        "Criticality",
+        "Plant code",
+        "Plant",
+        "Critical part",
+        "Storage bin",
+        "FASD",
+        "Availability status",
+        "Blocking status",
+        "Gest",
+        "MRP Type",
+        "MRP GRP",
+        "Blocked Stock Qty",
+        "Safety",
+        "Min",
+        "Max",
+        "Stock Quantity",
+        "Item Price",
+        "Stock Value",
+        "Valuation Type",
+        "Price Controller"
+    ]
+
     return {
         "currentFilters": current_filters,
-        "columnTitlesToExport": MATERIAL_PRICE_COLUMNS,
+        "columnTitlesToExport": columns_to_export,
         "materialPrice": True
     }
 
 
 # ==========================================================
 # 23. DOWNLOAD MATERIAL PRICE EXCEL
+# FIXED HTTP 500 HANDLING
 # ==========================================================
 
 def download_material_excel(
@@ -2085,27 +2139,25 @@ def download_material_excel(
     temp_path = temp_file.name
     temp_file.close()
 
+    max_attempts = MAX_API_RETRIES + 1
+
     try:
 
         with create_api_session() as session:
 
-            for attempt in range(
-                1,
-                MAX_API_RETRIES + 2
-            ):
+            for attempt in range(1, max_attempts + 1):
 
                 try:
 
                     status_placeholder.info(
-                        "Downloading SCEF Material Price..."
+                        "Downloading SCEF Material Price "
+                        f"(attempt {attempt}/{max_attempts})..."
                     )
 
                     with session.post(
                         url,
                         headers=request_headers,
-                        params={
-                            "country": country
-                        },
+                        params={"country": country},
                         json=payload,
                         timeout=(
                             API_CONNECT_TIMEOUT,
@@ -2124,35 +2176,28 @@ def download_material_excel(
                         )
 
                         if (
-                            "json" in content_type
+                            "application/json" in content_type
                             or "text/html" in content_type
                         ):
 
                             raise ValueError(
-                                "SCEF did not return "
-                                "an Excel file."
+                                "SCEF returned an error response "
+                                "instead of an Excel workbook."
                             )
 
                         downloaded_bytes = 0
 
-                        with open(
-                            temp_path,
-                            "wb"
-                        ) as file:
+                        with open(temp_path, "wb") as file:
 
-                            for chunk in (
-                                response.iter_content(
-                                    chunk_size=1024 * 1024
-                                )
+                            for chunk in response.iter_content(
+                                chunk_size=1024 * 1024
                             ):
 
                                 if chunk:
 
                                     file.write(chunk)
 
-                                    downloaded_bytes += (
-                                        len(chunk)
-                                    )
+                                    downloaded_bytes += len(chunk)
 
                     if downloaded_bytes == 0:
 
@@ -2160,21 +2205,18 @@ def download_material_excel(
                             "Downloaded Excel file is empty."
                         )
 
-                    with open(
-                        temp_path,
-                        "rb"
-                    ) as file:
+                    with open(temp_path, "rb") as file:
 
                         signature = file.read(4)
 
                     if signature != b"PK\x03\x04":
 
                         raise ValueError(
-                            "Invalid XLSX response."
+                            "Invalid XLSX response from SCEF."
                         )
 
                     status_placeholder.success(
-                        "Excel downloaded | "
+                        "Material Price Excel downloaded | "
                         f"{downloaded_bytes / (1024 * 1024):.2f} MB"
                     )
 
@@ -2189,34 +2231,53 @@ def download_material_excel(
                     )
 
                     if status_code in (401, 403):
-                        raise
 
-                    if status_code not in (
-                        408,
-                        429,
-                        500,
-                        502,
-                        503,
-                        504
+                        raise RuntimeError(
+                            "SCEF authentication failed. "
+                            "Verify the Material Price bearer token."
+                        ) from error
+
+                    retryable_statuses = {
+                        408, 413, 429,
+                        500, 502, 503, 504
+                    }
+
+                    if (
+                        status_code not in retryable_statuses
+                        or attempt == max_attempts
                     ):
-                        raise
 
-                    if attempt > MAX_API_RETRIES:
-                        raise
+                        raise RuntimeError(
+                            "Material Price export failed. "
+                            f"SCEF returned HTTP {status_code}. "
+                            "The original export payload has "
+                            "been restored. If this persists, "
+                            "check the SCEF export service logs."
+                        ) from error
+
+                    status_placeholder.warning(
+                        f"SCEF returned HTTP {status_code}. "
+                        "Retrying the original export request..."
+                    )
 
                 except (
                     requests.exceptions.Timeout,
                     requests.exceptions.ConnectionError
-                ):
+                ) as error:
 
-                    if attempt > MAX_API_RETRIES:
-                        raise
+                    if attempt == max_attempts:
+
+                        raise RuntimeError(
+                            "Material Price download failed "
+                            "after all retry attempts."
+                        ) from error
+
+                    status_placeholder.warning(
+                        "SCEF connection interrupted. Retrying..."
+                    )
 
                 time.sleep(
-                    min(
-                        2 ** attempt,
-                        8
-                    )
+                    min(2 ** attempt, 8)
                 )
 
     except Exception:
@@ -2229,7 +2290,7 @@ def download_material_excel(
 
 # ==========================================================
 # 24. FAST EXCEL TO POSTGRESQL IMPORT
-# MODIFIED: ONLY 4 COLUMNS + 5 VALUATION TYPES
+# ONLY 4 COLUMNS AND 5 VALUATION TYPES
 # ==========================================================
 
 def import_material_excel_fast(
@@ -2239,6 +2300,8 @@ def import_material_excel_fast(
 ):
 
     validate_table_name(table_name)
+
+    batch_size = max(1, int(batch_size))
 
     staging_table = (
         f"_staging_{table_name}_"
@@ -2252,14 +2315,12 @@ def import_material_excel_fast(
     cursor = None
 
     total_records = 0
-    batches = 0
-
-    scanned_records = 0
     excluded_records = 0
+    scanned_records = 0
+    batches = 0
 
     progress = st.progress(0)
     status = st.empty()
-
     metrics_placeholder = st.empty()
 
     start_time = time.monotonic()
@@ -2285,10 +2346,7 @@ def import_material_excel_fast(
             values_only=True
         )
 
-        header_row = next(
-            rows_iterator,
-            None
-        )
+        header_row = next(rows_iterator, None)
 
         if header_row is None:
 
@@ -2297,32 +2355,44 @@ def import_material_excel_fast(
             )
 
         # --------------------------------------------------
-        # NORMALIZE EXCEL COLUMN NAMES
+        # NORMALIZE COLUMN HEADERS
         # --------------------------------------------------
 
-        source_columns = []
+        def normalize_header(value):
 
-        for index, value in enumerate(header_row):
+            if value is None:
+                return ""
 
-            column_name = (
-                str(value).strip()
-                if value is not None
-                else f"Unnamed_Column_{index + 1}"
-            )
+            return " ".join(
+                str(value).strip().split()
+            ).casefold()
 
-            source_columns.append(column_name)
-
-        # --------------------------------------------------
-        # VALIDATE REQUIRED MATERIAL PRICE COLUMNS
-        # --------------------------------------------------
-
-        required_columns = MATERIAL_PRICE_COLUMNS
-
-        missing_columns = [
-            col
-            for col in required_columns
-            if col not in source_columns
+        source_columns = [
+            normalize_header(value)
+            for value in header_row
         ]
+
+        # --------------------------------------------------
+        # VALIDATE REQUIRED COLUMNS
+        # --------------------------------------------------
+
+        column_indexes = {}
+
+        missing_columns = []
+
+        for column in MATERIAL_PRICE_COLUMNS:
+
+            normalized_name = normalize_header(column)
+
+            if normalized_name not in source_columns:
+
+                missing_columns.append(column)
+
+            else:
+
+                column_indexes[column] = (
+                    source_columns.index(normalized_name)
+                )
 
         if missing_columns:
 
@@ -2331,15 +2401,6 @@ def import_material_excel_fast(
                 "required columns: "
                 + ", ".join(missing_columns)
             )
-
-        # --------------------------------------------------
-        # IDENTIFY COLUMN POSITIONS
-        # --------------------------------------------------
-
-        column_indexes = {
-            col: source_columns.index(col)
-            for col in required_columns
-        }
 
         valuation_index = column_indexes[
             "Valuation Type"
@@ -2350,13 +2411,12 @@ def import_material_excel_fast(
         ]
 
         # --------------------------------------------------
-        # CREATE POSTGRESQL STAGING TABLE
-        # ONLY FOUR BUSINESS COLUMNS
+        # CREATE FOUR-COLUMN STAGING TABLE
         # --------------------------------------------------
 
         create_staging_table(
             staging_table,
-            required_columns
+            MATERIAL_PRICE_COLUMNS
         )
 
         staging_created = True
@@ -2376,29 +2436,25 @@ def import_material_excel_fast(
         )
 
         status.info(
-            "Importing filtered Material Price "
-            "records into PostgreSQL..."
+            "Filtering Material Price records "
+            "and importing into PostgreSQL..."
         )
 
         # --------------------------------------------------
-        # PROCESS EXCEL ROWS
+        # PROCESS EXCEL RECORDS
         # --------------------------------------------------
 
         for row in rows_iterator:
 
-            if row is None:
-                continue
-
-            if all(
-                value is None
-                for value in row
+            if not row or all(
+                value is None for value in row
             ):
                 continue
 
             scanned_records += 1
 
             # ----------------------------------------------
-            # EXTRACT VALUATION TYPE
+            # READ VALUATION TYPE
             # ----------------------------------------------
 
             valuation_value = (
@@ -2414,13 +2470,12 @@ def import_material_excel_fast(
             )
 
             # ----------------------------------------------
-            # FILTER ALLOWED VALUATION TYPES
+            # FILTER FIVE ALLOWED VALUATION TYPES
             # ----------------------------------------------
 
             if valuation_type not in ALLOWED_VALUATION_TYPES:
 
                 excluded_records += 1
-
                 continue
 
             # ----------------------------------------------
@@ -2439,18 +2494,17 @@ def import_material_excel_fast(
             ):
 
                 excluded_records += 1
-
                 continue
 
             # ----------------------------------------------
-            # EXTRACT ONLY REQUIRED FOUR COLUMNS
+            # EXTRACT FOUR REQUIRED FIELDS
             # ----------------------------------------------
 
             normalized_row = []
 
-            for col in required_columns:
+            for column in MATERIAL_PRICE_COLUMNS:
 
-                index = column_indexes[col]
+                index = column_indexes[column]
 
                 value = (
                     row[index]
@@ -2458,7 +2512,7 @@ def import_material_excel_fast(
                     else None
                 )
 
-                if col == "Valuation Type":
+                if column == "Valuation Type":
 
                     normalized_row.append(
                         valuation_type
@@ -2477,10 +2531,7 @@ def import_material_excel_fast(
                         value.isoformat()
                     )
 
-                elif isinstance(
-                    value,
-                    (dict, list)
-                ):
+                elif isinstance(value, (dict, list)):
 
                     normalized_row.append(
                         json.dumps(
@@ -2493,7 +2544,7 @@ def import_material_excel_fast(
                 else:
 
                     normalized_row.append(
-                        str(value)
+                        str(value).strip()
                     )
 
             batch_rows.append(
@@ -2501,7 +2552,7 @@ def import_material_excel_fast(
             )
 
             # ----------------------------------------------
-            # POSTGRESQL BATCH INSERT
+            # INSERT BATCH INTO POSTGRESQL
             # ----------------------------------------------
 
             if len(batch_rows) >= batch_size:
@@ -2509,7 +2560,7 @@ def import_material_excel_fast(
                 inserted = fast_copy_rows(
                     cursor=cursor,
                     table_name=staging_table,
-                    columns=required_columns,
+                    columns=MATERIAL_PRICE_COLUMNS,
                     rows=batch_rows
                 )
 
@@ -2525,8 +2576,7 @@ def import_material_excel_fast(
             current_time = time.monotonic()
 
             if (
-                current_time
-                - last_ui_update
+                current_time - last_ui_update
                 >= PROGRESS_UPDATE_INTERVAL
             ):
 
@@ -2565,13 +2615,11 @@ def import_material_excel_fast(
                         f"{records_per_second:,.1f}"
                     )
 
-                progress_value = min(
-                    scanned_records / estimated_rows,
-                    0.99
-                )
-
                 progress.progress(
-                    progress_value
+                    min(
+                        scanned_records / estimated_rows,
+                        0.99
+                    )
                 )
 
                 status.info(
@@ -2583,7 +2631,7 @@ def import_material_excel_fast(
                 last_ui_update = current_time
 
         # --------------------------------------------------
-        # INSERT REMAINING ROWS
+        # INSERT FINAL BATCH
         # --------------------------------------------------
 
         if batch_rows:
@@ -2591,7 +2639,7 @@ def import_material_excel_fast(
             inserted = fast_copy_rows(
                 cursor=cursor,
                 table_name=staging_table,
-                columns=required_columns,
+                columns=MATERIAL_PRICE_COLUMNS,
                 rows=batch_rows
             )
 
@@ -2601,14 +2649,14 @@ def import_material_excel_fast(
             batch_rows.clear()
 
         # --------------------------------------------------
-        # VALIDATE RESULTS
+        # VALIDATE IMPORT
         # --------------------------------------------------
 
         if total_records == 0:
 
             raise ValueError(
                 "No Material Price records matched "
-                "the selected valuation types."
+                "the required valuation types."
             )
 
         cursor.execute(
@@ -2623,11 +2671,37 @@ def import_material_excel_fast(
         if int(staging_count) != total_records:
 
             raise ValueError(
-                "PostgreSQL record count mismatch."
+                "PostgreSQL staging record count mismatch."
+            )
+
+        # Validate valuation types in staging.
+
+        cursor.execute(
+            f"""
+            SELECT DISTINCT "Valuation Type"
+            FROM {quote_identifier(staging_table)}
+            """
+        )
+
+        database_valuations = {
+            row[0]
+            for row in cursor.fetchall()
+        }
+
+        invalid_valuations = (
+            database_valuations
+            - ALLOWED_VALUATION_TYPES
+        )
+
+        if invalid_valuations:
+
+            raise ValueError(
+                "Unexpected valuation types detected: "
+                + ", ".join(sorted(invalid_valuations))
             )
 
         # --------------------------------------------------
-        # COMMIT STAGING DATA
+        # COMMIT STAGING RECORDS
         # --------------------------------------------------
 
         raw_connection.commit()
@@ -2639,7 +2713,7 @@ def import_material_excel_fast(
         raw_connection = None
 
         # --------------------------------------------------
-        # REPLACE MATERIAL PRICE TABLE
+        # ATOMIC TABLE REPLACEMENT
         # --------------------------------------------------
 
         replace_database_table(
@@ -2687,7 +2761,7 @@ def import_material_excel_fast(
             )
 
         status.success(
-            "Material Price imported successfully. "
+            "Material Price successfully imported. "
             f"{total_records:,} records saved | "
             f"{excluded_records:,} excluded | "
             f"{elapsed:,.1f} seconds."
@@ -2722,6 +2796,7 @@ def import_material_excel_fast(
 
         if workbook is not None:
             workbook.close()
+
 
 
 # ==========================================================
