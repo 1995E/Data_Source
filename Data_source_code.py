@@ -381,7 +381,7 @@ MAX_TRACKING_WO_BATCH_SIZE = 10000
 MAX_TRACKING_PR_BATCH_SIZE = 10000
 MAX_TRACKING_PO_BATCH_SIZE = 10000
 
-MAX_MATERIAL_OVERVIEW_BATCH_SIZE = 100000
+MAX_MATERIAL_OVERVIEW_BATCH_SIZE = 10000
 DEFAULT_MATERIAL_OVERVIEW_BATCH_SIZE = 2000
 
 MAX_STANDARD_BATCH_SIZE = 100000
@@ -765,6 +765,7 @@ def migrate_material_tables():
             return "new_database"
 
         if new_overview_exists and old_excel_exists:
+
             raise RuntimeError(
                 "Migration conflict: material_overview "
                 "and complete_material_overview both exist."
@@ -1348,14 +1349,16 @@ def fast_copy_rows(
         for row in rows:
 
             writer.writerow([
-                None
-                if value is None
-                else str(value)
+                None if value is None else str(value)
                 for value in row
             ])
 
         buffer.seek(0)
 
+        # Use a dedicated NULL marker to preserve
+        # empty strings as distinct from SQL NULL.
+        # CSV writer quotes empty strings, while
+        # None is represented by an unquoted empty field.
         copy_csv_sql = (
             f"COPY {quote_identifier(table_name)} "
             f"({quoted_columns}) "
@@ -1971,22 +1974,6 @@ def fetch_and_save_to_postgresql(
 # 22. MATERIAL PRICE CONFIGURATION AND EXPORT PAYLOAD
 # ==========================================================
 
-MATERIAL_PRICE_COLUMNS = [
-    "Material n°",
-    "Item Price",
-    "Stock Value",
-    "Valuation Type"
-]
-
-ALLOWED_VALUATION_TYPES = {
-    "BLOC-17",
-    "BLOC-17/06",
-    "BLOC-20",
-    "BLOC32",
-    "BLOC-48"
-}
-
-
 def build_material_export_payload():
 
     """
@@ -2069,7 +2056,7 @@ def build_material_export_payload():
         })
 
     # Original SCEF export column list.
-    # Keep this unchanged for API compatibility.
+    # Keep unchanged for API compatibility.
 
     columns_to_export = [
         "Material n°",
@@ -2377,7 +2364,6 @@ def import_material_excel_fast(
         # --------------------------------------------------
 
         column_indexes = {}
-
         missing_columns = []
 
         for column in MATERIAL_PRICE_COLUMNS:
@@ -2796,7 +2782,6 @@ def import_material_excel_fast(
 
         if workbook is not None:
             workbook.close()
-
 
 
 # ==========================================================
