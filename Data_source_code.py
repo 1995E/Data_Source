@@ -350,7 +350,14 @@ def render_status(label, online=True):
 # 4. DATABASE CONFIGURATION
 # ==========================================================
 
-DATABASE_URL = st.secrets["DATABASE_URL"]
+DATABASE_URL = st.secrets.get("DATABASE_URL", "")
+
+if not DATABASE_URL:
+    st.error(
+        "DATABASE_URL is missing from Streamlit Secrets."
+    )
+    st.stop()
+
 
 PAGE_SIZE = 1000
 CSV_BATCH_SIZE = 5000
@@ -367,9 +374,11 @@ MIN_API_BATCH_SIZE = 100
 
 MAX_TRACKING_WO_BATCH_SIZE = 10000
 MAX_TRACKING_PR_BATCH_SIZE = 10000
-
-# NEW: TRACKING PO CONFIGURATION
 MAX_TRACKING_PO_BATCH_SIZE = 10000
+
+# NEW: MATERIAL PRICE CONFIGURATION
+MAX_MATERIAL_PRICE_BATCH_SIZE = 10000
+DEFAULT_MATERIAL_PRICE_BATCH_SIZE = 2000
 
 MAX_STANDARD_BATCH_SIZE = 100000
 
@@ -538,7 +547,7 @@ CONFIG = {
     },
 
     # ======================================================
-    # NEW TAB: TRACKING PO
+    # TRACKING PO
     # ======================================================
 
     "Tracking PO": {
@@ -561,6 +570,40 @@ CONFIG = {
         "default_batch_size": 2000,
 
         "max_batch_size": MAX_TRACKING_PO_BATCH_SIZE,
+
+        "default_filter": None,
+
+        "response_type": "json"
+    },
+
+    # ======================================================
+    # NEW TAB: MATERIAL PRICE
+    # ======================================================
+
+    "Material Price": {
+
+        "title": "SCEF Material Price",
+
+        "endpoint": (
+            API_BASE_URL
+            + "/api/v1/material/availability-on-stock"
+        ),
+
+        "table": "material_price",
+
+        "button": "Refresh Material Price",
+
+        "token_secret": (
+            "SCEF_MATERIAL_PRICE_BEARER_TOKEN"
+        ),
+
+        "default_batch_size": (
+            DEFAULT_MATERIAL_PRICE_BATCH_SIZE
+        ),
+
+        "max_batch_size": (
+            MAX_MATERIAL_PRICE_BATCH_SIZE
+        ),
 
         "default_filter": None,
 
@@ -600,9 +643,10 @@ ALLOWED_TABLES = {
     "complete_material_overview",
     "planned_orders",
     "tracking_pr",
+    "tracking_po",
 
     # NEW
-    "tracking_po"
+    "material_price"
 }
 
 
@@ -1038,7 +1082,8 @@ def extract_api_items(data):
                         return nested
 
     raise ValueError(
-        "Unexpected API response format."
+        "Unexpected API response format. "
+        "Inspect the JSON response structure."
     )
 
 
@@ -1427,8 +1472,11 @@ def fetch_api_page(
 
     while True:
 
-        # Compatible with Tracking WO, Tracking PR,
-        # Tracking PO and MRP Review.
+        # Matches the Material Price payload shown
+        # in the browser Network screenshots.
+        #
+        # Also retains compatibility with the
+        # existing Tracking WO, PR, PO and MRP APIs.
 
         payload = {
             "apiName": None,
@@ -2619,7 +2667,7 @@ st.markdown(
 # 28. NAVIGATION
 # ==========================================================
 
-# UPDATED: TRACKING PO ADDED
+# UPDATED: MATERIAL PRICE ADDED AS SIXTH TAB
 
 active_tab = st.segmented_control(
     "Workspace",
@@ -2628,7 +2676,8 @@ active_tab = st.segmented_control(
         "Material Overview",
         "MRP Review",
         "Tracking PR",
-        "Tracking PO"
+        "Tracking PO",
+        "Material Price"
     ],
     default="Tracking WO",
     label_visibility="collapsed"
@@ -2777,6 +2826,21 @@ with st.sidebar:
         delay_sec = 0.0
 
     else:
+
+        if active_tab == "Material Price":
+
+            st.info(
+                "Material Price JSON API"
+            )
+
+            st.caption(
+                "Endpoint: "
+                "/api/v1/material/availability-on-stock"
+            )
+
+            st.caption(
+                "Request method: POST | Country: Angola"
+            )
 
         apply_filter = st.toggle(
             "Apply Default Filter",
